@@ -654,6 +654,11 @@ pub fn config_path() -> PathBuf {
 /// temp-file-plus-rename like the token store, so a crash leaves either the
 /// old file or the new one.
 pub fn save_site(path: &Path, site: &SiteConfig) -> Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    // Lock before reading: independent Setup processes merge into the same file.
+    let _lock = crate::token::lock_store(path)?;
     let mut root: serde_json::Value = match std::fs::read_to_string(path) {
         Ok(text) => serde_json::from_str(&text)
             .map_err(|e| Error::Config(format!("{}: {e}", path.display())))?,
@@ -716,9 +721,6 @@ pub fn save_site(path: &Path, site: &SiteConfig) -> Result<()> {
         serde_json::Value::String(site.name.clone()),
     );
     let body = serde_json::to_string_pretty(&root).map_err(Error::Json)? + "\n";
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
     let tmp = path.with_file_name(format!(
         "config.json.tmp.{}.{}",
         std::process::id(),
@@ -880,6 +882,52 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn concurrent_setup_keeps_both_sites_and_existing_metadata() {
+        let dir = scratch("save-concurrently");
+        let path = dir.join("config.json");
+        // Child test processes exercise the same lock on Windows and Unix.
+        let lock = crate::token::lock_store(&path).unwrap();
+        let mut children: Vec<_> = ["first", "second"]
+            .into_iter()
+            .map(|name| {
+                std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "site::tests::setup_child_writer"])
+                    .env("WFTUI_TEST_SETUP_PATH", &path)
+                    .env("WFTUI_TEST_SETUP_NAME", name)
+                    .spawn()
+                    .unwrap()
+            })
+            .collect();
+        std::fs::write(&path, r#"{"operator_setting":42,"sites":[]}"#).unwrap();
+        drop(lock);
+        for child in &mut children {
+            assert!(child.wait().unwrap().success());
+        }
+        let root: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let mut names: Vec<_> = root["sites"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|site| site["name"].as_str().unwrap())
+            .collect();
+        names.sort_unstable();
+        assert_eq!(names, ["first", "second"]);
+        assert_eq!(root["operator_setting"], 42);
+        assert!(names.contains(&root["default_site"].as_str().unwrap()));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn setup_child_writer() {
+        let Some(path) = std::env::var_os("WFTUI_TEST_SETUP_PATH") else {
+            return;
+        };
+        let name = std::env::var("WFTUI_TEST_SETUP_NAME").unwrap();
+        save_site(Path::new(&path), &SiteConfig::blank(&name)).unwrap();
     }
 
     /// #37: re-saving a site through the Setup answers must not destroy
