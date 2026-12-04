@@ -1359,12 +1359,10 @@ impl App {
             // a list — keys, wheel, `G`, a click.
             self.autoload_more();
             // Wait up to 50ms for input; yields periodically to allow background tasks / pollers to refresh status.
-            if let Some(first) = crate::event::next(&reader, Duration::from_millis(50)) {
-                let mut inputs = vec![first];
-                // Non-blocking drain of any remaining pending events in the queue
-                while let Some(extra) = crate::event::next(&reader, Duration::ZERO) {
-                    inputs.push(extra);
-                }
+            // Then the rest of what is already queued, ending at a reader's
+            // death (`event::read_batch`).
+            let inputs = crate::event::read_batch(&reader, Duration::from_millis(50));
+            if !inputs.is_empty() {
                 for input in inputs {
                     match input {
                         crate::event::Input::Resize => {
@@ -2919,7 +2917,7 @@ impl App {
             h.list.page = 1;
             h.list.loading = true;
         }
-        self.load_forum(0, 1);
+        self.load_home_forum(0, 1);
     }
 
     /// Open a forum: into Home's right-hand pane when the two-pane layout is
@@ -3609,19 +3607,36 @@ fn resolve_profile_id(user_id: u32, found: Option<u32>) -> u32 {
     }
 }
 
-/// The thread list a `ForumLoaded` for `node_id` is addressed to: the topmost
-/// `ThreadList` — or Home's list pane — that is actually showing that forum.
-///
-/// Every caller points a list at a node *before* calling `load_forum`, and
-/// `Gate::wait` only spaces request starts, so two in-flight loads can finish
-/// out of order. Matching on the node is what stops the slower reply from
-/// overwriting the list that the faster one already filled — the same
-/// discipline `Msg::ThreadLoaded` applies with `thread_id`. `None` means the
-/// reply is stale: drop it.
+/// The list a NEW load of `node_id` is for: the topmost `ThreadList` — or
+/// Home's list pane — that is actually showing that forum. Every caller
+/// points a list at a node *before* calling `load_forum`.
 fn list_showing(screens: &mut [Screen], node_id: u32) -> Option<&mut screens::ThreadListState> {
     screens.iter_mut().rev().find_map(|s| match s {
         Screen::ThreadList(list) if list.node_id == node_id => Some(list),
         Screen::Home(h) if h.list.node_id == node_id => Some(&mut h.list),
+        _ => None,
+    })
+}
+
+/// The list a `ForumLoaded` is addressed to: the one, anywhere in the stack,
+/// still showing `node_id` and waiting on generation `seq`.
+///
+/// `Gate::wait` only spaces request starts, so two in-flight loads can finish
+/// out of order. Matching on the node and the generation is what stops the
+/// slower reply from overwriting the list that the faster one already
+/// filled. Generations are minted once per load, so at most one list can
+/// match; and the match is NOT "the topmost list showing the node", because
+/// a list waiting on its own reply can be buried under another list showing
+/// the same forum (`L` over Home's primed Latest). `None` means the reply is
+/// stale: drop it.
+fn list_awaiting(
+    screens: &mut [Screen],
+    node_id: u32,
+    seq: u64,
+) -> Option<&mut screens::ThreadListState> {
+    screens.iter_mut().rev().find_map(|s| match s {
+        Screen::ThreadList(list) if list.node_id == node_id && list.load_seq == seq => Some(list),
+        Screen::Home(h) if h.list.node_id == node_id && h.list.load_seq == seq => Some(&mut h.list),
         _ => None,
     })
 }
@@ -5305,6 +5320,97 @@ mod tests {
         // The composer must be gone and the status must say so.
         assert!(!app.screens.iter().any(|s| matches!(s, Screen::Compose(_))));
         assert_eq!(app.status, "Message sent.");
+    }
+
+    /// An overshot page's retry belongs to the view whose load overshot.
+    /// The clamp marked the matched view loading, then `load_thread` stamped
+    /// the TOPMOST view of that thread instead — so with two views of one
+    /// thread stacked, the lower one stayed "loading" forever and the upper
+    /// one was moved to a page nobody asked it for.
+    #[tokio::test]
+    async fn overshoot_retry_reloads_the_view_that_overshot_not_the_top_one() {
+        let mut app = test_app();
+        let view = |load_id: u64| {
+            Screen::ThreadView(screens::ThreadViewState {
+                thread: Thread {
+                    thread_id: 5,
+                    ..Default::default()
+                },
+                page: 9,
+                last_page: 9,
+                loading: load_id == 11,
+                load_id,
+                ..Default::default()
+            })
+        };
+        app.screens.push(view(11)); // the lower view, waiting on page 9
+        app.screens.push(view(22)); // the upper view, settled
+
+        app.handle_msg(Msg::ThreadLoaded {
+            id: 5,
+            page: 9,
+            load_id: 11,
+            result: Err(TaskError {
+                message: "invalid page".into(),
+                code: Some("invalid_page".into()),
+                max_page: Some(3),
+                kind: TaskErrorKind::Api(400),
+            }),
+        });
+
+        let Screen::ThreadView(lower) = &app.screens[0] else {
+            panic!("lower view");
+        };
+        let Screen::ThreadView(upper) = &app.screens[1] else {
+            panic!("upper view");
+        };
+        assert_eq!(lower.last_page, 3);
+        assert!(lower.loading, "the clamped reload is the lower view's");
+        assert_ne!(lower.load_id, 11, "and carries a fresh id for its reply");
+        assert_eq!(upper.load_id, 22, "the upper view was not the one asking");
+        assert!(!upper.loading);
+    }
+
+    /// The conversation twin of the thread-view retry above.
+    #[tokio::test]
+    async fn conversation_overshoot_retry_reloads_the_view_that_overshot() {
+        let mut app = test_app();
+        let view = |load_id: u64| {
+            Screen::ConversationView(screens::ConversationViewState {
+                conversation: Conversation {
+                    conversation_id: 7,
+                    ..Default::default()
+                },
+                page: 4,
+                last_page: 4,
+                loading: load_id == 11,
+                load_id,
+                ..Default::default()
+            })
+        };
+        app.screens.push(view(11));
+        app.screens.push(view(22));
+        app.handle_msg(Msg::ConversationLoaded {
+            id: 7,
+            page: 4,
+            load_id: 11,
+            mark_read: false,
+            result: Err(TaskError {
+                message: "invalid page".into(),
+                code: Some("invalid_page".into()),
+                max_page: Some(2),
+                kind: TaskErrorKind::Api(400),
+            }),
+        });
+        let Screen::ConversationView(lower) = &app.screens[0] else {
+            panic!("lower view");
+        };
+        let Screen::ConversationView(upper) = &app.screens[1] else {
+            panic!("upper view");
+        };
+        assert!(lower.loading && lower.load_id != 11);
+        assert_eq!(upper.load_id, 22);
+        assert!(!upper.loading);
     }
 
     /// Issue #550: a `ConversationLoaded` error that carries `max_page` (the
@@ -12450,6 +12556,149 @@ mod tests {
             Some(Screen::Home(h)) => assert_eq!(h.list.threads[0].thread_id, 901),
             _ => panic!("home"),
         }
+    }
+
+    /// A list reply belongs to the list that asked, wherever it sits in the
+    /// stack. Routing picked the TOPMOST list showing the node and only then
+    /// compared `load_seq`, so on a narrow terminal `L` pressed while Home's
+    /// primed Latest was in flight pushed a second Latest list, Home's reply
+    /// met that one, failed its check and was dropped — and Home's list kept
+    /// `loading` for the rest of the session: `r`/`[`/`]` refused, and the
+    /// loop repainted at 8 fps forever (`animation_step`).
+    #[tokio::test]
+    async fn forum_reply_for_a_buried_list_reaches_it_not_the_top_list() {
+        let mut app = test_app();
+        app.screens.push(screens::home_state(false));
+        // Narrow layout: `dual` stays false, so `L` pushes its own list.
+        app.prime_home_list();
+        let home_seq = match app.screens.first() {
+            Some(Screen::Home(h)) => {
+                assert!(h.list.loading, "Home's Latest is in flight");
+                h.list.load_seq
+            }
+            _ => panic!("home"),
+        };
+        app.execute_action(Action::OpenLatestThreads);
+        let top_seq = match app.screens.last() {
+            Some(Screen::ThreadList(l)) if l.node_id == 0 => l.load_seq,
+            _ => panic!("L must push a Latest list on a narrow terminal"),
+        };
+        assert_ne!(home_seq, top_seq);
+        let reply = |id: u32| ForumReply {
+            forum: common::models::Forum::default(),
+            threads: vec![Thread {
+                thread_id: id,
+                ..Default::default()
+            }],
+            sticky: Vec::new(),
+            pagination: common::models::Pagination {
+                current_page: 1,
+                last_page: 1,
+                total: 1,
+                per_page: 20,
+            },
+        };
+
+        app.handle_msg(Msg::ForumLoaded {
+            node_id: 0,
+            page: 1,
+            append: false,
+            seq: home_seq,
+            result: Ok(reply(1)),
+        });
+        match app.screens.first() {
+            Some(Screen::Home(h)) => {
+                assert!(!h.list.loading, "Home's own reply must settle Home");
+                assert_eq!(h.list.threads[0].thread_id, 1);
+            }
+            _ => panic!("home"),
+        }
+        match app.screens.last() {
+            Some(Screen::ThreadList(l)) => {
+                assert!(l.loading, "the pushed list still waits on its own load");
+                assert!(l.threads.is_empty(), "and never took Home's rows");
+            }
+            _ => panic!("list"),
+        }
+
+        app.handle_msg(Msg::ForumLoaded {
+            node_id: 0,
+            page: 1,
+            append: false,
+            seq: top_seq,
+            result: Ok(reply(2)),
+        });
+        assert!(
+            matches!(app.screens.last(), Some(Screen::ThreadList(l)) if !l.loading && l.threads[0].thread_id == 2)
+        );
+        assert!(
+            app.animation_step().is_none(),
+            "with both loads settled nothing may keep animating"
+        );
+    }
+
+    /// The same rule for the catalogs: `g r` twice stacks two Resources
+    /// screens, and the lower one's reply must reach it rather than be
+    /// dropped against the upper one's id — its reload keys refuse while it
+    /// is loading, so it was stuck for good.
+    #[tokio::test]
+    async fn resources_reply_reaches_the_screen_that_asked_when_two_are_stacked() {
+        let mut app = test_app();
+        app.screens.push(screens::home_state(false));
+        app.execute_action(Action::OpenResources);
+        let lower = match app.screens.last() {
+            Some(Screen::Resources(r)) => r.load_id,
+            _ => panic!("resources"),
+        };
+        app.execute_action(Action::OpenResources);
+        let upper = match app.screens.last() {
+            Some(Screen::Resources(r)) => r.load_id,
+            _ => panic!("resources"),
+        };
+        assert_ne!(lower, upper);
+        app.handle_msg(Msg::ResourceLoaded {
+            page: 1,
+            load_id: lower,
+            result: Ok(common::models::ResourceListReply {
+                resources: vec![common::models::Resource::default()],
+                pagination: common::models::Pagination::default(),
+            }),
+        });
+        let n = app.screens.len();
+        assert!(
+            matches!(&app.screens[n - 2], Screen::Resources(r) if !r.loading && r.items.len() == 1),
+            "the lower screen asked, so the lower screen settles"
+        );
+        assert!(
+            matches!(&app.screens[n - 1], Screen::Resources(r) if r.loading && r.items.is_empty()),
+            "the upper screen is still waiting on its own load"
+        );
+    }
+
+    /// The gallery twin of the Resources case.
+    #[tokio::test]
+    async fn media_reply_reaches_the_screen_that_asked_when_two_are_stacked() {
+        let mut app = test_app();
+        app.screens.push(screens::home_state(false));
+        app.execute_action(Action::OpenMediaGallery);
+        let lower = match app.screens.last() {
+            Some(Screen::MediaGallery(m)) => m.load_id,
+            _ => panic!("gallery"),
+        };
+        app.execute_action(Action::OpenMediaGallery);
+        app.handle_msg(Msg::MediaLoaded {
+            page: 1,
+            load_id: lower,
+            result: Ok(common::models::MediaListReply {
+                media: vec![common::models::MediaItem::default()],
+                pagination: common::models::Pagination::default(),
+            }),
+        });
+        let n = app.screens.len();
+        assert!(
+            matches!(&app.screens[n - 2], Screen::MediaGallery(m) if !m.loading && m.items.len() == 1)
+        );
+        assert!(matches!(&app.screens[n - 1], Screen::MediaGallery(m) if m.loading));
     }
 
     /// Opening a forum starts its window over. Carrying `pages_loaded` from

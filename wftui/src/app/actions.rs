@@ -755,20 +755,31 @@ impl App {
         });
     }
 
-    /// A fresh load: mints a new generation, so every reply still in flight
-    /// for this list is now stale and will be dropped (#705).
+    /// A fresh load into the topmost list showing `node_id`: mints a new
+    /// generation, so every reply still in flight for this list is now stale
+    /// and will be dropped (#705).
     pub fn load_forum(&mut self, node_id: u32, page: u32) {
-        let seq = self.next_list_seq;
-        self.next_list_seq += 1;
+        let seq = self.mint_list_seq();
         if let Some(list) = self.list_mut_for(node_id) {
-            list.load_seq = seq;
-            // A fresh load starts the window over: leaving `pages_loaded`
-            // where the previous forum left it made the first fill ask for
-            // `page + pages_loaded` — page 4 of a forum just opened (#705).
-            list.pages_loaded = 1;
-            list.fill_budget = FILL_PAGE_BUDGET;
+            restart_list_load(list, seq);
         }
         self.load_forum_page(node_id, page, false, seq);
+    }
+
+    /// `load_forum` for Home's own list pane, whatever is stacked above it:
+    /// the topmost list showing the same node may be a pushed one.
+    pub(super) fn load_home_forum(&mut self, node_id: u32, page: u32) {
+        let seq = self.mint_list_seq();
+        if let Some(Screen::Home(h)) = self.screens.first_mut() {
+            restart_list_load(&mut h.list, seq);
+        }
+        self.load_forum_page(node_id, page, false, seq);
+    }
+
+    fn mint_list_seq(&mut self) -> u64 {
+        let seq = self.next_list_seq;
+        self.next_list_seq += 1;
+        seq
     }
 
     /// `append` marks a viewport-fill page (#699) — see `Msg::ForumLoaded`.
@@ -827,6 +838,14 @@ impl App {
             view.load_id = load_id;
             view.loading = true;
         }
+        self.fetch_thread(id, page, load_id);
+    }
+
+    /// The request half of `load_thread`, for a caller that has already
+    /// stamped `load_id` on the exact view the reply is for — the
+    /// overshot-page retry, whose view need not be the topmost one showing
+    /// that thread.
+    pub(super) fn fetch_thread(&mut self, id: u32, page: u32, load_id: u64) {
         let api = self.api.clone();
         let tx = self.tx.clone();
         let session_generation = self.session_generation;
@@ -905,6 +924,11 @@ impl App {
             view.load_id = load_id;
             view.loading = true;
         }
+        self.fetch_conversation(id, page, mark_read, load_id);
+    }
+
+    /// The request half of `load_conversation`, as `fetch_thread`.
+    pub(super) fn fetch_conversation(&mut self, id: u32, page: u32, mark_read: bool, load_id: u64) {
         let api = self.api.clone();
         let tx = self.tx.clone();
         let session_generation = self.session_generation;
@@ -1458,4 +1482,14 @@ fn ask_error_text(e: &TaskError) -> String {
         }
         _ => e.message.clone(),
     }
+}
+
+/// Stamp a fresh load generation onto `list` (#705). A fresh load also
+/// starts the window over: leaving `pages_loaded` where the previous forum
+/// left it made the first fill ask for `page + pages_loaded` — page 4 of a
+/// forum just opened.
+fn restart_list_load(list: &mut screens::ThreadListState, seq: u64) {
+    list.load_seq = seq;
+    list.pages_loaded = 1;
+    list.fill_budget = FILL_PAGE_BUDGET;
 }

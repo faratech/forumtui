@@ -170,6 +170,15 @@ fn main() -> std::process::ExitCode {
     // before the default panic hook prints backtrace/errors to stdout/stderr.
     let original_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |panic_info| {
+        // The input reader's panic is not the UI's: the loop sees the dead
+        // channel as `ReaderDied` and respawns it (`event::next`), so
+        // restoring the terminal here would leave a running UI drawing on
+        // the normal screen, and printing would scribble over the frame.
+        // Log it instead.
+        if !event::panic_ends_ui(std::thread::current().name()) {
+            tracing::error!("input reader panicked: {panic_info}");
+            return;
+        }
         // Shared with `TerminalGuard::drop` — each crossterm restore command
         // is issued in its own `execute!` call so a Windows-unsupported
         // PopKeyboardEnhancementFlags can never skip the rest (issue #531).

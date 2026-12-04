@@ -42,7 +42,7 @@ pub fn spawn_reader() -> Receiver<Input> {
 pub fn spawn_reader_with_prefix(prefix: Vec<u8>) -> Receiver<Input> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::Builder::new()
-        .name("wftui-reader".into())
+        .name(READER_THREAD.into())
         .spawn(move || {
             #[cfg(all(feature = "images", unix))]
             for event in startup_events(prefix) {
@@ -236,8 +236,17 @@ fn decode_startup_events(bytes: &[u8]) -> Vec<Input> {
                 remaining = &remaining[len..];
                 continue;
             }
-            if let Some(len) = crate::images::unix::sequence_len(remaining.as_bytes())
-                && (remaining.starts_with("\x1b[") || remaining.starts_with("\x1bO"))
+            // SS3 (`ESC O`) is framed as a fixed three bytes, so a non-ASCII
+            // third character puts the cut inside it: that is no SS3 key but
+            // Alt+O and then the character, and slicing there panicked the
+            // reader thread. CSI ends on an ASCII final byte, always a char
+            // boundary.
+            let framed = crate::images::unix::sequence_len(remaining.as_bytes())
+                .filter(|&len| remaining.is_char_boundary(len));
+            let csi = remaining.starts_with("\x1b[");
+            let ss3 = remaining.starts_with("\x1bO");
+            if let Some(len) = framed
+                && (csi || ss3)
             {
                 let sequence = &remaining[2..len];
                 let code = match sequence.as_bytes().last() {
@@ -304,7 +313,7 @@ fn decode_startup_events(bytes: &[u8]) -> Vec<Input> {
                 // destinations or screen keys before the user typed a thing.
                 remaining = &remaining[len..];
                 continue;
-            } else if !remaining.starts_with("\x1b[") && !remaining.starts_with("\x1bO") {
+            } else if !csi && !(ss3 && remaining.len() < 3) {
                 modifiers |= KeyModifiers::ALT;
                 remaining = &remaining[1..];
             }
@@ -337,12 +346,41 @@ pub fn should_process_key(k: &KeyEvent) -> bool {
 }
 
 /// Wait up to `timeout` for the next input from the reader thread.
+///
+/// A disconnected channel is a reader that died without saying so — a
+/// panic, which sends nothing. It reads as `ReaderDied`, so the loop takes
+/// the #653 respawn/exit path; read as "no input yet", `recv_timeout`
+/// returned at once forever and the loop spun at 100% CPU with no input.
 pub fn next(rx: &Receiver<Input>, timeout: Duration) -> Option<Input> {
     match rx.recv_timeout(timeout) {
         Ok(input) => Some(input),
         Err(RecvTimeoutError::Timeout) => None,
-        Err(RecvTimeoutError::Disconnected) => None,
+        Err(RecvTimeoutError::Disconnected) => Some(Input::ReaderDied),
     }
+}
+
+/// Wait up to `timeout` for input, then take everything else already queued.
+/// The batch ends at a `ReaderDied`: past it the channel only ever answers
+/// `Disconnected`, which `next` reports as another death, forever.
+pub fn read_batch(rx: &Receiver<Input>, timeout: Duration) -> Vec<Input> {
+    let mut batch: Vec<Input> = next(rx, timeout).into_iter().collect();
+    while !matches!(batch.last(), None | Some(Input::ReaderDied))
+        && let Some(extra) = next(rx, Duration::ZERO)
+    {
+        batch.push(extra);
+    }
+    batch
+}
+
+/// The name of the reader thread. A panic there is recovered by the UI loop
+/// (`next` reports the death, the loop respawns), so the panic hook must not
+/// restore the terminal out from under a UI that keeps running.
+pub const READER_THREAD: &str = "wftui-reader";
+
+/// Whether a panic on `thread` ends the UI, and so owns the terminal
+/// restore: every thread but the reader's.
+pub fn panic_ends_ui(thread: Option<&str>) -> bool {
+    thread != Some(READER_THREAD)
 }
 
 /// True if this key press should terminate the app from anywhere
@@ -368,6 +406,73 @@ mod tests {
             !reader_should_restart(MAX_READER_RESPAWNS + 1),
             "past the cap the client must quit cleanly, not respawn forever"
         );
+    }
+
+    /// A reader thread that dies without saying so (a panic) leaves only a
+    /// disconnected channel behind. That must read as a death, so the loop
+    /// respawns or exits through the #653 policy; read as "no input yet",
+    /// `recv_timeout` returned at once forever and the UI spun at 100% CPU
+    /// with no way to type.
+    #[test]
+    fn disconnected_reader_reports_reader_died() {
+        let (tx, rx) = std::sync::mpsc::channel::<Input>();
+        drop(tx);
+        assert!(matches!(
+            next(&rx, Duration::from_millis(10)),
+            Some(Input::ReaderDied)
+        ));
+    }
+
+    /// The loop drains a batch with `next`, which now reports a dead channel
+    /// as `ReaderDied` on every call: the batch has to end at the first one,
+    /// or the drain itself would spin forever.
+    #[test]
+    fn a_batch_ends_at_the_readers_death() {
+        let (tx, rx) = std::sync::mpsc::channel::<Input>();
+        tx.send(Input::Resize).unwrap();
+        drop(tx);
+        let batch = read_batch(&rx, Duration::from_millis(10));
+        assert!(matches!(batch[..], [Input::Resize, Input::ReaderDied]));
+
+        let (tx, rx) = std::sync::mpsc::channel::<Input>();
+        assert!(read_batch(&rx, Duration::from_millis(1)).is_empty());
+        drop(tx);
+    }
+
+    /// Only the reader's own panic is recoverable in place; any other
+    /// thread's still restores the terminal (hard rule 4).
+    #[test]
+    fn only_the_readers_panic_leaves_the_terminal_to_the_ui() {
+        assert!(!panic_ends_ui(Some(READER_THREAD)));
+        assert!(panic_ends_ui(Some("main")));
+        assert!(panic_ends_ui(None));
+    }
+
+    /// `ESC O` (SS3) is framed as a fixed three bytes. A non-ASCII third
+    /// character — `ESC O é` typed during the startup probe, or `ESC O` and
+    /// an invalid byte (decoded as the three-byte U+FFFD) — put that cut
+    /// inside a character, and slicing there panicked the reader thread.
+    /// Neither is an SS3 key: it is Alt+O and then the character.
+    #[cfg(all(feature = "images", unix))]
+    #[test]
+    fn startup_ss3_followed_by_multibyte_char_does_not_panic() {
+        let alt_o = |input: &Input| {
+            matches!(input, Input::Key(k)
+                if k.code == KeyCode::Char('O') && k.modifiers == KeyModifiers::ALT)
+        };
+        let keys = decode_startup_events(b"\x1bO\xc3\xa9");
+        assert_eq!(keys.len(), 2);
+        assert!(alt_o(&keys[0]));
+        assert!(matches!(keys[1], Input::Key(k) if k.code == KeyCode::Char('\u{e9}')));
+
+        let keys = decode_startup_events(b"\x1bO\xff");
+        assert_eq!(keys.len(), 2);
+        assert!(alt_o(&keys[0]));
+        assert!(matches!(keys[1], Input::Key(k) if k.code == KeyCode::Char('\u{fffd}')));
+
+        // A real SS3 key is untouched.
+        let keys = decode_startup_events(b"\x1bOA");
+        assert!(matches!(keys[..], [Input::Key(k)] if k.code == KeyCode::Up));
     }
 
     #[test]

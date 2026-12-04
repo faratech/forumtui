@@ -491,14 +491,16 @@ impl App {
                 result,
             } => {
                 let mut fill_next: Option<(u32, u32, u64)> = None;
-                let list = self
-                    .list_mut_for(node_id)
-                    // #705: a reply for a load this list is no longer waiting
-                    // on is not this list's reply. Clicking through forums
-                    // fast left pages from the forum just left behind landing
-                    // in the list that replaced it — appended into it, even,
-                    // when the page number happened to line up.
-                    .filter(|list| list.load_seq == seq);
+                // #705: a reply for a load no list is waiting on any more is
+                // nobody's reply. Clicking through forums fast left pages
+                // from the forum just left behind landing in the list that
+                // replaced it — appended into it, even, when the page number
+                // happened to line up. And the list that IS waiting may sit
+                // under another list showing the same forum, so the reply is
+                // matched by its generation anywhere in the stack, never by
+                // "the topmost list showing this node" (that dropped a
+                // buried list's reply and left it loading forever).
+                let list = super::list_awaiting(&mut self.screens, node_id, seq);
                 if let Some(list) = list {
                     match result {
                         Ok(reply) => {
@@ -589,6 +591,7 @@ impl App {
                     }
                     _ => None,
                 });
+                let mut retry: Option<u32> = None;
                 if let Some(view) = view {
                     let keep = self
                         .keep_thread_position
@@ -632,14 +635,31 @@ impl App {
                             match e.max_page {
                                 Some(max) if max >= 1 && max != page => {
                                     view.last_page = max;
-                                    let id = view.thread.thread_id;
                                     view.loading = true;
-                                    self.load_thread(id, max);
+                                    retry = Some(max);
                                 }
                                 _ => view.error = Some(e.message),
                             }
                         }
                     }
+                }
+                if let Some(max) = retry {
+                    // The retry belongs to the view this reply matched, which
+                    // need not be the topmost view of the thread: re-stamp
+                    // THAT view and fetch for it, rather than `load_thread`'s
+                    // topmost-view stamp, which left this one loading forever.
+                    let fresh = self.next_load_id();
+                    if let Some(view) = self.screens.iter_mut().find_map(|s| match s {
+                        Screen::ThreadView(view)
+                            if view.thread.thread_id == id && view.load_id == load_id =>
+                        {
+                            Some(view)
+                        }
+                        _ => None,
+                    }) {
+                        view.load_id = fresh;
+                    }
+                    self.fetch_thread(id, max, fresh);
                 }
             }
             Msg::ReplySent { composer, result } => {
@@ -816,6 +836,7 @@ impl App {
                 result,
             } => {
                 let mut mark_read: Option<u32> = None;
+                let mut retry: Option<u32> = None;
                 if let Some(view) = self.screens.iter_mut().rev().find_map(|s| match s {
                     Screen::ConversationView(view)
                         if view.conversation.conversation_id == id && view.load_id == load_id =>
@@ -866,12 +887,31 @@ impl App {
                                 Some(max) if max >= 1 && max != page => {
                                     view.last_page = max;
                                     view.loading = true;
-                                    self.load_conversation(id, max, user_opened);
+                                    retry = Some(max);
                                 }
                                 _ => view.error = Some(e.message),
                             }
                         }
                     }
+                }
+                if let Some(max) = retry {
+                    // As `ThreadLoaded`: the matched view, not the topmost.
+                    let fresh = self.next_load_id();
+                    if let Some(view) = self.screens.iter_mut().find_map(|s| match s {
+                        Screen::ConversationView(view)
+                            if view.conversation.conversation_id == id
+                                && view.load_id == load_id =>
+                        {
+                            Some(view)
+                        }
+                        Screen::Inbox(inbox) => inbox.view.as_mut().filter(|view| {
+                            view.conversation.conversation_id == id && view.load_id == load_id
+                        }),
+                        _ => None,
+                    }) {
+                        view.load_id = fresh;
+                    }
+                    self.fetch_conversation(id, max, user_opened, fresh);
                 }
                 if let Some(cid) = mark_read {
                     // Keep the client's own picture in step with the server:
@@ -1153,13 +1193,15 @@ impl App {
                 load_id,
                 result,
             } => {
+                // Matched by the load's id anywhere in the stack: a second
+                // gallery pushed over a loading one must not make the lower
+                // one's reply look stale and strand it loading.
                 let gallery = self.screens.iter_mut().rev().find_map(|s| match s {
-                    Screen::MediaGallery(m) => Some(m),
+                    Screen::MediaGallery(m) if m.load_id == load_id => Some(m),
                     _ => None,
                 });
                 if let Some(m) = gallery
                     && m.loading
-                    && m.load_id == load_id
                 {
                     match result {
                         Ok(reply) => {
@@ -1184,13 +1226,13 @@ impl App {
                 load_id,
                 result,
             } => {
+                // By id anywhere in the stack, as `MediaLoaded`.
                 let resources = self.screens.iter_mut().rev().find_map(|s| match s {
-                    Screen::Resources(r) => Some(r),
+                    Screen::Resources(r) if r.load_id == load_id => Some(r),
                     _ => None,
                 });
                 if let Some(r) = resources
                     && r.loading
-                    && r.load_id == load_id
                 {
                     match result {
                         Ok(reply) => {
