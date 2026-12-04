@@ -78,6 +78,9 @@ pub struct WfApiClient {
     /// thumbnails can never sit in front of the request the user is waiting
     /// on (issue #543).
     pub image_gate: Arc<Gate>,
+    /// How long one content fetch (its redirect walk included) may take
+    /// from its first send: `REQUEST_TIMEOUT`, shortened only by tests.
+    content_timeout: Duration,
     /// Ask the AI turns (`ask_ai`): chat.php's own 3 s spacing, kept apart
     /// from `api_gate` so a question never delays the next navigation.
     pub ai_gate: Arc<Gate>,
@@ -192,6 +195,7 @@ impl WfApiClient {
             search_gate: Arc::new(Gate::new(config::SEARCH_MIN_INTERVAL_MS)),
             write_gate: Arc::new(Gate::new(config::WRITE_COOLDOWN_MS)),
             image_gate: Arc::new(Gate::new(config::IMAGE_MIN_INTERVAL_MS)),
+            content_timeout: config::REQUEST_TIMEOUT,
             ai_gate: Arc::new(Gate::new(config::AI_MIN_INTERVAL_MS)),
         })
     }
@@ -305,6 +309,7 @@ impl WfApiClient {
             search_gate: self.search_gate.clone(),
             write_gate: self.write_gate.clone(),
             image_gate: self.image_gate.clone(),
+            content_timeout: self.content_timeout,
             ai_gate: self.ai_gate.clone(),
         }))
     }
@@ -954,14 +959,18 @@ impl WfApiClient {
     /// followed it, then the https/loopback scheme rule, at most
     /// `MAX_REDIRECT_HOPS`), and is then judged as a URL of its own —
     /// `check_url`, its lane, and the preflight lookup — before it is sent.
-    /// The whole walk shares one `REQUEST_TIMEOUT`, and the image gate is
-    /// waited on once, as when reqwest followed the hops itself.
+    /// The whole walk shares one `REQUEST_TIMEOUT`, counted from its first
+    /// send, and the image gate is waited on once, before it, as when
+    /// reqwest followed the hops itself.
     async fn content_response(&self, url: &str) -> Result<reqwest::Response> {
         use crate::http::ContentLane;
         let refused = |refusal: crate::http::NonPublicDestination| Error::FetchRejected(refusal.0);
         let mut current = reqwest::Url::parse(url)
             .map_err(|e| Error::FetchRejected(format!("unparseable image URL {url:?}: {e}")))?;
-        let deadline = tokio::time::Instant::now() + config::REQUEST_TIMEOUT;
+        // Taken at the first send, after the gate: the timeout bounds the
+        // requests, never the wait for the lane (a 429 penalty can hold it
+        // past the whole timeout).
+        let mut deadline: Option<tokio::time::Instant> = None;
         let mut hops = 0usize;
         let mut gated = false;
         loop {
@@ -978,6 +987,8 @@ impl WfApiClient {
                 ContentLane::Strict => &self.image_http,
                 ContentLane::OwnMedia => &self.own_image_http,
             };
+            let deadline =
+                *deadline.get_or_insert_with(|| tokio::time::Instant::now() + self.content_timeout);
             let response = tokio::time::timeout_at(deadline, client.get(current.clone()).send())
                 .await
                 .map_err(|_| {
@@ -4529,6 +4540,31 @@ mod tests {
         // When the lane frees, the poller finds the session gone and says so
         // instead of refreshing a grant that was signed out.
         assert!(matches!(poller.await.unwrap(), Err(Error::NoToken)));
+    }
+
+    /// The content walk's timeout bounds the requests, not the wait for the
+    /// image lane: it starts at the first send. Started before the gate wait,
+    /// a lane held by a 429 penalty longer than the timeout made every
+    /// queued image time out at once, without a request, and stay a
+    /// placeholder until a manual retry.
+    #[tokio::test]
+    async fn the_content_timeout_starts_at_the_send_not_before_the_gate() {
+        let server = MockServer::start().await;
+        let _env = EnvGuard::hold(&server.uri(), "/tmp/wftui-t-content-deadline");
+        Mock::given(method("GET"))
+            .and(path("/data/a.png"))
+            .respond_with(png())
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut c = logged_in_client("tok-1").await;
+        c.content_timeout = Duration::from_millis(500);
+        c.image_gate.penalize(Duration::from_millis(900));
+        let bytes = c
+            .fetch_bytes(&format!("{}/data/a.png", server.uri()), 1024)
+            .await
+            .expect("a gate wait longer than the timeout is not a timeout");
+        assert_eq!(&bytes[..4], b"\x89PNG");
     }
 
     /// Behind a proxy, the proxy resolves every target, so the private-name
