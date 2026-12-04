@@ -164,8 +164,8 @@ pub fn is_newer(candidate: &str, current: &str) -> bool {
 // --------------------------------------------------------------------- feed
 
 /// GitHub's release object, the fields the updater reads. Every field is
-/// `#[serde(default)]` per the models rule; the whole captured body lives in
-/// `testdata/github_release_latest.json`.
+/// `#[serde(default)]` per the models rule; the whole captured body (this
+/// repository's v0.0.6) lives in `testdata/github_release_latest.json`.
 #[derive(Debug, Default, Clone, Deserialize)]
 #[serde(default)]
 pub struct Release {
@@ -1287,13 +1287,14 @@ mod tests {
         }
     }
 
-    /// The captured `releases/latest` body (htop-win's, the same shape) must
-    /// decode whole — every field the updater reads is present on the wire.
+    /// The captured `releases/latest` body — this repository's own v0.0.6,
+    /// whole and unfiltered — must decode, and every field the updater reads
+    /// must be present on the wire.
     #[test]
     fn release_fixture_deserializes_the_whole_captured_body() {
         let r: Release =
             serde_json::from_str(include_str!("testdata/github_release_latest.json")).unwrap();
-        assert_eq!(r.tag_name, "v0.2.9");
+        assert_eq!(r.tag_name, "v0.0.6");
         assert!(r.html_url.starts_with("https://github.com/"));
         assert!(!r.draft && !r.prerelease);
         assert!(
@@ -1306,6 +1307,33 @@ mod tests {
                 .iter()
                 .all(|a| a.browser_download_url.starts_with("https://"))
         );
+    }
+
+    /// The release the workflow really publishes carries the bare binary for
+    /// every platform the updater targets, in both editions, plus the sums
+    /// file: `pick_assets` resolves each against the captured v0.0.6 body.
+    #[test]
+    fn the_published_release_has_every_asset_the_updater_picks() {
+        let r: Release =
+            serde_json::from_str(include_str!("testdata/github_release_latest.json")).unwrap();
+        let version = version_of_tag(&r.tag_name);
+        for target in [
+            Target::LinuxX86_64,
+            Target::WindowsX64,
+            Target::WindowsX86,
+            Target::WindowsArm64,
+        ] {
+            for edition in ["", "-xf"] {
+                let name = target.asset_name_for(edition, version);
+                assert!(
+                    r.assets.iter().any(|a| a.name == name),
+                    "the release has no {name}"
+                );
+            }
+        }
+        let (binary, sums) = pick_assets(&r, Target::LinuxX86_64).unwrap();
+        assert!(binary.size > 0 && binary.browser_download_url.starts_with("https://"));
+        assert_eq!(sums.name, SUMS_ASSET);
     }
 
     /// #131: the updater is on exactly where a release asset exists. The

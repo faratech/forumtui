@@ -64,7 +64,7 @@ Release platforms, as built by [.github/workflows/release-binaries.yml](.github/
 
 ### Building from source
 
-Requires Rust **1.100.0** (pinned by [rust-toolchain.toml](rust-toolchain.toml); `rustup` picks it up automatically). No C toolchain is needed — the dependency graph is pure Rust.
+Requires Rust **1.100.1** (pinned by [rust-toolchain.toml](rust-toolchain.toml); `rustup` picks it up automatically). No C toolchain is needed — the dependency graph is pure Rust.
 
 ```sh
 git clone https://github.com/faratech/forumtui
@@ -371,7 +371,7 @@ Release builds check the GitHub release feed in the background (first check a fe
 ```text
 forumtui/
 ├── Cargo.toml            workspace (members: common, wftui) + release profile
-├── rust-toolchain.toml   pins Rust 1.100.0 (clippy + rustfmt components)
+├── rust-toolchain.toml   pins Rust 1.100.1 (clippy + rustfmt components)
 ├── wftui/                the `wftui` binary (ratatui/crossterm TUI)
 │   ├── Cargo.toml        features: images (default), builtin-windowsforum (default)
 │   ├── assets/           embedded sign-in logo (built-in edition)
