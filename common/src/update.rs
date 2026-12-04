@@ -929,8 +929,18 @@ fn since_last_check(root: &Path, target: Target) -> Option<Duration> {
     let text = std::fs::read_to_string(last_check_path(root, target)).ok()?;
     let then = text.trim().parse::<u64>().ok()?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
+    // A stamp well ahead of the clock (one that ran fast, then was set back)
+    // is no record: read as "just now" it throttled every automatic check
+    // until the clock caught up, and nothing rewrites it meanwhile. A
+    // little ahead is ordinary skew between instances.
+    if then > now.saturating_add(FUTURE_CHECK_SKEW.as_secs()) {
+        return None;
+    }
     Some(Duration::from_secs(now.saturating_sub(then)))
 }
+
+/// How far ahead of this clock a `last-check` stamp may be and still count.
+const FUTURE_CHECK_SKEW: Duration = Duration::from_secs(5 * 60);
 
 fn note_check(root: &Path, target: Target) {
     if std::fs::create_dir_all(root).is_ok()
@@ -2042,6 +2052,32 @@ mod tests {
                 "sudo install -m755 '/cfg/update/pending-1/wftui' '/usr/local/bin/wftui.new' && sudo mv -f '/usr/local/bin/wftui.new' '/usr/local/bin/wftui'"
             );
         }
+    }
+
+    /// A `last-check` stamp from the future (a clock that ran ahead, then
+    /// was set back) read as "checked just now" through `saturating_sub`,
+    /// and nothing rewrites the stamp while checks are throttled: automatic
+    /// update checks stayed off until the clock caught up with it, however
+    /// far ahead that was. A stamp more than a little ahead is no record.
+    #[test]
+    fn future_last_check_does_not_throttle() {
+        let root = scratch("future-check");
+        std::fs::create_dir_all(&root).unwrap();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let stamp =
+            |secs: u64| std::fs::write(last_check_path(&root, host()), secs.to_string()).unwrap();
+        stamp(now + 30 * 24 * 3600);
+        assert!(
+            since_last_check(&root, host()).is_none(),
+            "a stamp a month ahead must not throttle"
+        );
+        // Ordinary clock jitter between instances is still "just now".
+        stamp(now + 60);
+        assert!(since_last_check(&root, host()).is_some_and(|age| age < MIN_CHECK_INTERVAL));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

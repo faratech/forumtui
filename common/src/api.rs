@@ -389,27 +389,40 @@ impl WfApiClient {
     /// just rejected, or nothing at all) does the session end outright, with
     /// the original error returned and the dead token erased.
     pub async fn valid_token(&self) -> Result<String> {
-        if self.requests_paused() {
-            return Err(Error::Throttled);
-        }
-        let mut guard = self.tokens.lock().await;
-        let existing = guard.as_ref().ok_or(Error::NoToken)?.clone();
-        if !existing.access_expired(OffsetDateTime::now_utc()) {
-            return Ok(existing.access_token);
-        }
-        if existing.refresh_token.is_empty() {
-            *guard = None;
-            // A malformed/legacy token set with no refresh grant must not
-            // erase a newer sibling session that replaced the store.
-            if self.recovery_source.is_none() {
-                let _ = self.store.erase_if_matches(&existing);
+        let (mut guard, existing) = loop {
+            if self.requests_paused() {
+                return Err(Error::Throttled);
             }
-            return Err(Error::NoToken);
-        }
+            let mut guard = self.tokens.lock().await;
+            let existing = guard.as_ref().ok_or(Error::NoToken)?.clone();
+            if !existing.access_expired(OffsetDateTime::now_utc()) {
+                return Ok(existing.access_token);
+            }
+            if existing.refresh_token.is_empty() {
+                *guard = None;
+                // A malformed/legacy token set with no refresh grant must not
+                // erase a newer sibling session that replaced the store.
+                if self.recovery_source.is_none() {
+                    let _ = self.store.erase_if_matches(&existing);
+                }
+                return Err(Error::NoToken);
+            }
+            // Refresh is origin traffic too. Callers acquire their own
+            // dispatch slots only AFTER this refresh and its token lock have
+            // completed.
+            if Gate::try_acquire_all(&[&self.api_gate]) {
+                break (guard, existing);
+            }
+            // Wait for the lane WITHOUT the token lock: a 429 holds it for
+            // up to an hour, and sign-out (`take_tokens`), a sign-in waiting
+            // on its snapshot and every other caller would queue behind this
+            // one for all of it — the long-cooldown hold `dispatch_token`
+            // already refuses. Everything is re-checked after the wait:
+            // another caller may have refreshed, or the session may be gone.
+            drop(guard);
+            Gate::wait_until_ready(&[&self.api_gate]).await;
+        };
         let refresh_token = existing.refresh_token.clone();
-        // Refresh is origin traffic too. Callers acquire their own dispatch
-        // slots only AFTER this refresh and its token lock have completed.
-        self.api_gate.wait().await;
         let err =
             match oauth::refresh(&self.http, &self.base, &refresh_token, &self.client_id).await {
                 Ok(mut refreshed) => {
@@ -875,37 +888,16 @@ impl WfApiClient {
         // name keeps a non-public address only on its exact origin and
         // media paths (#146); a proxied target is looked up here first,
         // since the proxy, not our resolver, resolves it (#147).
-        let req = if self.image_uses_bearer(url) {
+        let response = if self.image_uses_bearer(url) {
             self.http
                 .get(url)
                 .bearer_auth(self.dispatch_token(&[&self.image_gate]).await?)
+                .send()
+                .await
+                .map_err(fetch_send_error)?
         } else {
-            use crate::http::ContentLane;
-            let parsed = reqwest::Url::parse(url)
-                .map_err(|e| Error::FetchRejected(format!("unparseable image URL {url:?}: {e}")))?;
-            self.content
-                .check_url(&parsed)
-                .map_err(|refusal| Error::FetchRejected(refusal.0))?;
-            let lane = self.content.lane(&parsed);
-            if lane == ContentLane::Strict {
-                self.content
-                    .preflight(&parsed)
-                    .await
-                    .map_err(|refusal| Error::FetchRejected(refusal.0))?;
-            }
-            self.image_gate.wait().await;
-            match lane {
-                ContentLane::Strict => self.image_http.get(parsed),
-                ContentLane::OwnMedia => self.own_image_http.get(parsed),
-            }
+            self.content_response(url).await?
         };
-        let response = req
-            .send()
-            .await
-            .map_err(|e| match crate::http::non_public_refusal(&e) {
-                Some(refusal) => Error::FetchRejected(refusal.0.clone()),
-                None => Error::Http(e),
-            })?;
         if !response.status().is_success() {
             let err = check_status(response)
                 .await
@@ -951,6 +943,78 @@ impl WfApiClient {
         Ok(buf)
     }
 
+    /// The response for a content URL (not our own API): judged by the
+    /// content policy before anything is sent (#130, #146, #147).
+    ///
+    /// A client behind a proxy does not follow redirects (the proxy resolves
+    /// hop targets, so a hop's address can only be judged by a lookup the
+    /// synchronous redirect policy cannot make). This walks them instead:
+    /// each `Location` is resolved against the current URL, passes the same
+    /// per-hop gate as the stock policy (`hop_check` for the lane that
+    /// followed it, then the https/loopback scheme rule, at most
+    /// `MAX_REDIRECT_HOPS`), and is then judged as a URL of its own —
+    /// `check_url`, its lane, and the preflight lookup — before it is sent.
+    /// The whole walk shares one `REQUEST_TIMEOUT`, and the image gate is
+    /// waited on once, as when reqwest followed the hops itself.
+    async fn content_response(&self, url: &str) -> Result<reqwest::Response> {
+        use crate::http::ContentLane;
+        let refused = |refusal: crate::http::NonPublicDestination| Error::FetchRejected(refusal.0);
+        let mut current = reqwest::Url::parse(url)
+            .map_err(|e| Error::FetchRejected(format!("unparseable image URL {url:?}: {e}")))?;
+        let deadline = tokio::time::Instant::now() + config::REQUEST_TIMEOUT;
+        let mut hops = 0usize;
+        let mut gated = false;
+        loop {
+            self.content.check_url(&current).map_err(refused)?;
+            let lane = self.content.lane(&current);
+            if lane == ContentLane::Strict {
+                self.content.preflight(&current).await.map_err(refused)?;
+            }
+            if !gated {
+                self.image_gate.wait().await;
+                gated = true;
+            }
+            let client = match lane {
+                ContentLane::Strict => &self.image_http,
+                ContentLane::OwnMedia => &self.own_image_http,
+            };
+            let response = tokio::time::timeout_at(deadline, client.get(current.clone()).send())
+                .await
+                .map_err(|_| {
+                    Error::Io(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("timed out fetching {url}"),
+                    ))
+                })?
+                .map_err(fetch_send_error)?;
+            // Only a proxied client leaves redirects to this walk.
+            if !(self.content.proxied() && response.status().is_redirection()) {
+                return Ok(response);
+            }
+            let Some(next) = response
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|location| current.join(location).ok())
+            else {
+                return Ok(response);
+            };
+            hops += 1;
+            if hops > crate::http::MAX_REDIRECT_HOPS {
+                return Err(Error::FetchRejected(format!(
+                    "too many redirects from {url}"
+                )));
+            }
+            self.content.hop_check(&next, lane).map_err(refused)?;
+            if !crate::http::redirect_scheme_allowed(&next) {
+                return Err(Error::FetchRejected(
+                    crate::http::REDIRECT_SCHEME_REFUSAL.to_string(),
+                ));
+            }
+            current = next;
+        }
+    }
+
     /// The exact image authentication boundary, also used by the image
     /// cache: protected API bytes must not be reused across forum accounts.
     /// URL parsing normalizes host/scheme case, default ports and dot paths.
@@ -967,6 +1031,16 @@ impl WfApiClient {
             && target.host_str() == api.host_str()
             && target.port_or_known_default() == api.port_or_known_default()
             && target.path().starts_with(api.path())
+    }
+}
+
+/// A send failure from an image fetch: a content-policy refusal raised
+/// inside the client (resolver or redirect policy) surfaces as
+/// `FetchRejected`, anything else as the transport error it is.
+fn fetch_send_error(e: reqwest::Error) -> Error {
+    match crate::http::non_public_refusal(&e) {
+        Some(refusal) => Error::FetchRejected(refusal.0.clone()),
+        None => Error::Http(e),
     }
 }
 
@@ -4416,6 +4490,148 @@ mod tests {
                 other => panic!("{u} must be refused, got {other:?}"),
             }
         }
+    }
+
+    /// A refresh that has to wait out a rate-limit penalty must not hold the
+    /// token lock while it waits. It did: `valid_token` took the lock, saw
+    /// the access token expired and slept on `api_gate` (a 429 holds that
+    /// lane for up to an hour), so sign-out's `take_tokens` — and the
+    /// sign-in that waits for its snapshot — queued behind a background
+    /// poller for the whole penalty.
+    #[tokio::test(start_paused = true)]
+    async fn logout_is_not_blocked_by_a_refresh_waiting_out_a_penalty() {
+        let _env = EnvGuard::hold("http://127.0.0.1:9", "/tmp/wftui-t-refresh-lock");
+        let c = Arc::new(WfApiClient::new().unwrap());
+        c.set_tokens(TokenSet {
+            origin: String::new(),
+            client_id: String::new(),
+            access_token: "expired".into(),
+            refresh_token: "refresh-1".into(),
+            expires_at: OffsetDateTime::now_utc().unix_timestamp() - 10,
+            scope: "test".into(),
+        })
+        .await
+        .unwrap();
+        c.api_gate.penalize(Duration::from_secs(600));
+        let poller = {
+            let c = c.clone();
+            tokio::spawn(async move { c.valid_token().await })
+        };
+        // Let the poller reach its gate wait.
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        let taken = tokio::time::timeout(Duration::from_secs(1), c.take_tokens())
+            .await
+            .expect("sign-out must not wait out a poller's gate penalty")
+            .unwrap();
+        assert!(taken.is_some(), "the grant was still there to take");
+        // When the lane frees, the poller finds the session gone and says so
+        // instead of refreshing a grant that was signed out.
+        assert!(matches!(poller.await.unwrap(), Err(Error::NoToken)));
+    }
+
+    /// Behind a proxy, the proxy resolves every target, so the private-name
+    /// check is the local preflight lookup — and it ran on the first URL
+    /// only. A public image that answered `302` to an https name resolving
+    /// to a private address was followed straight through the proxy (a blind
+    /// request into the user's network). Every hop is preflighted now; the
+    /// refusal comes before anything is sent for the hop.
+    #[tokio::test]
+    async fn proxied_redirect_to_a_private_name_is_refused() {
+        let proxy = MockServer::start().await;
+        let _env = EnvGuard::hold(&proxy.uri(), "/tmp/wftui-t-proxy-hop");
+        Mock::given(method("GET"))
+            .and(path("/x.png"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("location", "https://intranet.example/secret.png"),
+            )
+            .expect(1)
+            .mount(&proxy)
+            .await;
+        let proxy_url = format!("http://proxy.corp.example:{}", proxy.address().port());
+        let policy = crate::http::ContentPolicy::with_proxy_env("http://forum.example", |name| {
+            matches!(name, "HTTPS_PROXY" | "HTTP_PROXY").then(|| proxy_url.clone())
+        })
+        .with_fixed_dns("proxy.corp.example", &["127.0.0.1"])
+        .with_fixed_dns("cdn.example", &["8.8.8.8"])
+        .with_fixed_dns("intranet.example", &["10.0.0.5"]);
+        let c = logged_in_client("tok-1")
+            .await
+            .with_content_policy(policy, Some(&proxy_url));
+        match c.fetch_bytes("http://cdn.example/x.png", 1024).await {
+            Err(Error::FetchRejected(msg)) => {
+                assert!(msg.contains("non-public"), "{msg}")
+            }
+            other => panic!("the hop to a private name must be refused, got {other:?}"),
+        }
+        let tunnelled = proxy
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .any(|r| r.method.as_str() == "CONNECT");
+        assert!(!tunnelled, "nothing may be sent toward the private hop");
+    }
+
+    /// The manual redirect walk a proxied fetch uses resolves a relative
+    /// `Location` and stops past four hops, as the stock policy did.
+    #[tokio::test]
+    async fn proxied_redirects_resolve_relative_locations_and_stop_after_four_hops() {
+        let proxy = MockServer::start().await;
+        let _env = EnvGuard::hold(&proxy.uri(), "/tmp/wftui-t-proxy-chain");
+        // A forum reached as `localhost`: its whole origin is own media, and
+        // plain http to a loopback name passes the hop scheme gate, so the
+        // walk is observable through a plain-http mock proxy.
+        let base = "http://localhost:9";
+        Mock::given(method("GET"))
+            .and(path("/a.png"))
+            .respond_with(ResponseTemplate::new(302).insert_header("location", "/b.png"))
+            .mount(&proxy)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/b.png"))
+            .respond_with(png())
+            .mount(&proxy)
+            .await;
+        for i in 1..=5 {
+            Mock::given(method("GET"))
+                .and(path(format!("/h{i}.png")))
+                .respond_with(
+                    ResponseTemplate::new(302)
+                        .insert_header("location", format!("/h{}.png", i + 1)),
+                )
+                .mount(&proxy)
+                .await;
+        }
+        Mock::given(method("GET"))
+            .and(path("/h6.png"))
+            .respond_with(png())
+            .mount(&proxy)
+            .await;
+        let proxy_url = format!("http://proxy.corp.example:{}", proxy.address().port());
+        let policy = crate::http::ContentPolicy::with_proxy_env(base, |name| {
+            matches!(name, "HTTPS_PROXY" | "HTTP_PROXY").then(|| proxy_url.clone())
+        })
+        .with_fixed_dns("proxy.corp.example", &["127.0.0.1"]);
+        let c = logged_in_client("tok-1")
+            .await
+            .with_content_policy(policy, Some(&proxy_url));
+
+        let bytes = c
+            .fetch_bytes(&format!("{base}/a.png"), 1024)
+            .await
+            .expect("a relative redirect on the forum's own media is followed");
+        assert_eq!(&bytes[..4], b"\x89PNG");
+
+        // Five hops (h1 -> ... -> h6) is one too many.
+        assert!(
+            c.fetch_bytes(&format!("{base}/h1.png"), 1024)
+                .await
+                .is_err(),
+            "past four hops the walk stops"
+        );
     }
 
     #[tokio::test]

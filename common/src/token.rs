@@ -221,7 +221,18 @@ impl Store {
         }
         let _lock = lock_store(&self.path)?;
         let current = match std::fs::read(&self.path) {
-            Ok(bytes) => serde_json::from_slice::<TokenSet>(&bytes)?,
+            Ok(bytes) => match serde_json::from_slice::<TokenSet>(&bytes) {
+                Ok(current) => current,
+                Err(_) => {
+                    // Unparseable: it holds no sibling's grant to protect,
+                    // and an error here made sign-out put the session back
+                    // and revoke nothing. Set it aside (still under the
+                    // lock — `quarantine_corrupt` would take it again and
+                    // block on itself) and let the sign-out go on.
+                    std::fs::rename(&self.path, sibling_with_suffix(&self.path, "corrupt"))?;
+                    return Ok(false);
+                }
+            },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
             Err(e) => return Err(e.into()),
         };
@@ -468,6 +479,29 @@ mod tests {
         assert!(store.erase_if_matches(&newer).unwrap());
         assert!(store.load().unwrap().is_none());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Sign-out compares the store against its snapshot before erasing.
+    /// A store that became unparseable mid-run (a hand edit, a torn disk)
+    /// returned the parse error, and `take_tokens` then put the grant back
+    /// and revoked nothing. An unparseable store holds no sibling's grant to
+    /// protect: it is set aside as `token.json.corrupt`, and the sign-out
+    /// goes on.
+    #[test]
+    fn erase_if_matches_sets_aside_an_unparseable_store() {
+        let dir =
+            std::env::temp_dir().join(format!("wftui-token-erase-corrupt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::with_path(dir.join("token.json"));
+        std::fs::write(dir.join("token.json"), b"{ not json").unwrap();
+        assert!(!store.erase_if_matches(&sample()).unwrap());
+        assert!(!dir.join("token.json").exists());
+        assert_eq!(
+            std::fs::read(dir.join("token.json.corrupt")).unwrap(),
+            b"{ not json"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn sample() -> TokenSet {

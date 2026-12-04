@@ -72,7 +72,9 @@ pub fn build_with_ua(ua: &str) -> Result<reqwest::Client> {
 /// which then only ever sees the proxy's own name; that name is exempt
 /// (#147). The per-address guarantee for a proxied target is then
 /// `ContentPolicy::preflight`'s local lookup, which is best effort; the
-/// literal and per-hop checks still apply in full.
+/// literal and per-hop checks still apply in full. A proxied client does
+/// not follow redirects: `fetch_bytes` walks them itself so that every hop,
+/// not just the first URL, is preflighted.
 pub fn build_public_with_ua(
     ua: &str,
     policy: Arc<ContentPolicy>,
@@ -89,15 +91,20 @@ pub(crate) fn content_client_builder(
     lane: ContentLane,
 ) -> reqwest::ClientBuilder {
     install_crypto_provider();
+    // Behind a proxy a hop's address can only be judged by a lookup, which
+    // the synchronous redirect policy cannot make: `fetch_bytes` follows
+    // those redirects itself, preflighting every hop.
+    let redirect = if policy.proxied() {
+        reqwest::redirect::Policy::none()
+    } else {
+        hop_policy(Some((policy.clone(), lane)))
+    };
     reqwest::Client::builder()
         .user_agent(ua)
         .connect_timeout(config::CONNECT_TIMEOUT)
         .timeout(config::REQUEST_TIMEOUT)
-        .dns_resolver(PublicOnlyResolver {
-            policy: policy.clone(),
-            lane,
-        })
-        .redirect(hop_policy(Some((policy, lane))))
+        .dns_resolver(PublicOnlyResolver { policy, lane })
+        .redirect(redirect)
 }
 
 /// Which of the two content clients a fetch uses (#146).
@@ -282,7 +289,7 @@ impl ContentPolicy {
     /// itself own media. That client's resolver keeps the forum's
     /// non-public addresses, so a hop to another port or path on that
     /// name must not use it (#146).
-    fn hop_check(
+    pub(crate) fn hop_check(
         &self,
         url: &reqwest::Url,
         lane: ContentLane,
@@ -319,6 +326,14 @@ impl ContentPolicy {
             .as_ref()
             .and_then(|u| u.host_str())
             .is_some_and(|own| normalize_name(own) == normalize_name(host))
+    }
+
+    /// Whether the proxy variables name a proxy. Then the proxy resolves
+    /// targets, not `PublicOnlyResolver`, so a redirect hop is only judged
+    /// by address if this client follows it itself (see
+    /// `content_client_builder`).
+    pub fn proxied(&self) -> bool {
+        !self.proxy_hosts.is_empty()
     }
 
     fn is_proxy_host(&self, host: &str) -> bool {
@@ -581,7 +596,7 @@ fn redirect_policy() -> reqwest::redirect::Policy {
 /// client cannot be redirected to another port or path on the forum's
 /// own name (#146).
 fn hop_policy(public_only: Option<(Arc<ContentPolicy>, ContentLane)>) -> reqwest::redirect::Policy {
-    const MAX_HOPS: usize = 4;
+    const MAX_HOPS: usize = MAX_REDIRECT_HOPS;
     reqwest::redirect::Policy::custom(move |attempt| {
         if let Some((policy, lane)) = &public_only
             && let Err(refusal) = policy.hop_check(attempt.url(), *lane)
@@ -595,19 +610,32 @@ fn hop_policy(public_only: Option<(Arc<ContentPolicy>, ContentLane)>) -> reqwest
         if attempt.previous().len() > MAX_HOPS {
             return attempt.error("too many redirects");
         }
-        let url = attempt.url();
-        let loopback = url.host_str().is_some_and(|h| {
-            matches!(
-                h.to_ascii_lowercase().as_str(),
-                "127.0.0.1" | "localhost" | "::1"
-            )
-        });
-        if url.scheme() == "https" || (url.scheme() == "http" && loopback) {
+        if redirect_scheme_allowed(attempt.url()) {
             attempt.follow()
         } else {
-            attempt.error("refusing to follow a redirect to a non-https, non-loopback URL")
+            attempt.error(REDIRECT_SCHEME_REFUSAL)
         }
     })
+}
+
+/// How many redirects any client follows.
+pub(crate) const MAX_REDIRECT_HOPS: usize = 4;
+
+pub(crate) const REDIRECT_SCHEME_REFUSAL: &str =
+    "refusing to follow a redirect to a non-https, non-loopback URL";
+
+/// The scheme half of the per-hop gate: https, or http to an exact loopback
+/// host. `host_str()` is the parser's normalised host, which brackets an
+/// IPv6 literal — `[::1]`, never `::1`, which could not match (so an
+/// `http://[::1]` test forum or feed could follow no redirect at all).
+pub(crate) fn redirect_scheme_allowed(url: &reqwest::Url) -> bool {
+    let loopback = url.host_str().is_some_and(|h| {
+        matches!(
+            h.to_ascii_lowercase().as_str(),
+            "127.0.0.1" | "localhost" | "[::1]"
+        )
+    });
+    url.scheme() == "https" || (url.scheme() == "http" && loopback)
 }
 
 #[cfg(test)]
@@ -1063,6 +1091,21 @@ mod tests {
     // the boundary is `> MAX_HOPS`, exactly like the Policy::limited(4) this
     // policy replaced. An earlier draft used `>=` and followed one hop fewer
     // than the stock policy did.
+    /// `host_str()` brackets an IPv6 literal, so the loopback rule must name
+    /// `[::1]`: comparing against `::1` never matched, and an `http://[::1]`
+    /// test forum or update feed could follow no redirect at all.
+    #[test]
+    fn an_ipv6_loopback_hop_passes_the_scheme_gate() {
+        let ok = |u: &str| redirect_scheme_allowed(&reqwest::Url::parse(u).unwrap());
+        assert!(ok("http://[::1]:8080/x"));
+        assert!(ok("http://127.0.0.1/x"));
+        assert!(ok("http://LOCALHOST/x"));
+        assert!(ok("https://example.com/x"));
+        assert!(!ok("http://example.com/x"));
+        assert!(!ok("http://[::2]/x"));
+        assert!(!ok("ftp://[::1]/x"));
+    }
+
     #[tokio::test]
     async fn four_redirect_hops_still_follow() {
         let client = build().unwrap();

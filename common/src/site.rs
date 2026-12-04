@@ -729,10 +729,24 @@ pub fn save_site(path: &Path, site: &SiteConfig) -> Result<()> {
             .map(|d| d.subsec_nanos())
             .unwrap_or(0)
     ));
-    std::fs::write(&tmp, body)?;
-    std::fs::rename(&tmp, path).inspect_err(|_| {
+    // As the token store writes (#111): a fresh temp file, synced before the
+    // rename, and removed whatever step fails — a failed write used to leave
+    // the half-written temp behind.
+    let result = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
+        f.write_all(body.as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
         let _ = std::fs::remove_file(&tmp);
-    })?;
+    }
+    result?;
     Ok(())
 }
 

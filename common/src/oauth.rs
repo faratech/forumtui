@@ -399,7 +399,14 @@ pub async fn register_link(
         .send()
         .await?;
     let status = resp.status().as_u16();
-    let body = resp.bytes().await?;
+    // A non-2xx body is read under the error cap (#46/#145), like every
+    // other: a WAF or proxy page that streams without end must not hold the
+    // sign-in for the whole request timeout.
+    let body = if (200..300).contains(&status) {
+        resp.bytes().await?.to_vec()
+    } else {
+        crate::http::read_error_body(resp).await
+    };
     #[derive(Deserialize)]
     struct Reg {
         id: String,
@@ -554,7 +561,13 @@ async fn token_request(
     if status == 429 {
         return Err(crate::api::error_from_response(resp).await);
     }
-    let body = resp.bytes().await?;
+    // Under the error cap when it is an error (#46/#145): a refresh runs
+    // under the token lock, so an endless error page held every caller.
+    let body = if (200..300).contains(&status) {
+        resp.bytes().await?.to_vec()
+    } else {
+        crate::http::read_error_body(resp).await
+    };
     #[derive(Deserialize)]
     struct TokenResp {
         access_token: String,
@@ -1296,6 +1309,77 @@ mod tests {
             two,
             "recovers at once"
         );
+    }
+
+    /// A server that answers `status` with a chunked body that never ends.
+    async fn endless_error_server(status: u16) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let mut head = Vec::new();
+                    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match sock.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => head.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    let reply = format!(
+                        "HTTP/1.1 {status} Error\r\nContent-Type: text/html\r\nTransfer-Encoding: chunked\r\n\r\n"
+                    );
+                    if sock.write_all(reply.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    let chunk = vec![b'x'; 16 * 1024];
+                    loop {
+                        let frame = format!("{:x}\r\n", chunk.len());
+                        if sock.write_all(frame.as_bytes()).await.is_err()
+                            || sock.write_all(&chunk).await.is_err()
+                            || sock.write_all(b"\r\n").await.is_err()
+                        {
+                            return;
+                        }
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    /// The OAuth endpoints' error bodies are read under the 64 KiB error
+    /// cap like every other non-2xx body (#46/#145). `token_request` and
+    /// `register_link` read them with `resp.bytes()`, so a WAF or proxy page
+    /// that streamed without end held the refresh (under the token lock) or
+    /// the sign-in for the whole request timeout, buffering all of it.
+    #[tokio::test]
+    async fn oauth_error_bodies_are_read_under_the_cap() {
+        const QUICK: Duration = Duration::from_secs(10);
+        let client = crate::http::build().unwrap();
+
+        let base = endless_error_server(502).await;
+        match tokio::time::timeout(QUICK, refresh(&client, &base, "r", "cid")).await {
+            Ok(Err(Error::OAuth {
+                code,
+                status,
+                message,
+            })) => {
+                assert_eq!((code.as_str(), status), ("http_error", 502));
+                assert!(message.len() <= crate::http::MAX_ERROR_BODY);
+            }
+            Ok(other) => panic!("expected an http_error, got {other:?}"),
+            Err(_) => panic!("the token endpoint's error body was read to the end"),
+        }
+
+        let base = endless_error_server(503).await;
+        match tokio::time::timeout(QUICK, register_link(&client, &base, "s", "c")).await {
+            Ok(Err(Error::OAuth { status, .. })) => assert_eq!(status, 503),
+            Ok(other) => panic!("expected an OAuth error, got {other:?}"),
+            Err(_) => panic!("the register endpoint's error body was read to the end"),
+        }
     }
 
     #[tokio::test]
