@@ -472,9 +472,11 @@ fn render_conversations_rows(
     // Rows are built once per (width, data) and reused (#23) — same shape as
     // the thread list's cache.
     let items: Vec<ListItem> = {
-        let rows = s
-            .row_cache
-            .get(tw, conversations_fingerprint(&s.conversations), || {
+        let rows = s.row_cache.get(
+            tw,
+            conversations_fingerprint(&s.conversations),
+            super::age_minute(),
+            || {
                 s.conversations
                     .iter()
                     .map(|c| {
@@ -508,7 +510,8 @@ fn render_conversations_rows(
                         (line1, line2)
                     })
                     .collect()
-            });
+            },
+        );
         rows.iter()
             .map(|(title, meta)| ListItem::new(vec![title.clone(), meta.clone()]))
             .collect()
@@ -561,56 +564,62 @@ fn render_alerts_rows(
     }
 
     // Alert rows are width-independent (nothing truncates against the pane),
-    // so the cache keys on the data fingerprint alone (#23).
+    // so the cache keys on the data fingerprint and the minute (their ages)
+    // alone (#23).
     let items: Vec<ListItem> = {
-        let rows = s.row_cache.get(0, alerts_fingerprint(&s.alerts), || {
-            s.alerts
-                .iter()
-                .map(|a| {
-                    let (marker, style) = if a.viewed() {
-                        (Span::raw(" "), theme.dim())
-                    } else {
-                        (
-                            Span::styled(g.unread.to_string(), Style::new().fg(theme.accent)),
-                            theme.base().add_modifier(Modifier::BOLD),
-                        )
-                    };
-                    // XF carries the alert KIND in `action` (`quote`/`mention`/
-                    // `reaction`/`insert`/`award`/…); `content_type` is the CONTENT's
-                    // type (`post`/`trophy`/`user`/…) and never contains "quote" or
-                    // "mention" (issue #601).
-                    let action = a.action.to_ascii_lowercase();
-                    let kind_glyph = if action.contains("quote") {
-                        g.quote_alert
-                    } else if action.contains("mention") {
-                        g.mention
-                    } else {
-                        // Reaction/insert/award/etc. share the reply glyph — the
-                        // glyph set has no dedicated reaction mark.
-                        g.reply_alert
-                    };
-                    // `alert_text` is the server-rendered human-readable body (built
-                    // from the alert handler's push template); fall back to
-                    // `content_type action` for a payload that hasn't populated it.
-                    let body = if a.alert_text.is_empty() {
-                        format!("{} {}", a.content_type, a.action)
-                            .trim()
-                            .replace('_', " ")
-                    } else {
-                        a.alert_text.clone()
-                    };
-                    Line::from(vec![
-                        Span::raw(" "),
-                        marker,
-                        Span::raw(" "),
-                        Span::styled(format!("{kind_glyph} "), theme.dim()),
-                        Span::styled(a.username.clone(), style),
-                        Span::styled(format!("  {body} "), theme.dim()),
-                        Span::styled(fmt_age(a.event_date), theme.dim()),
-                    ])
-                })
-                .collect()
-        });
+        let rows = s.row_cache.get(
+            0,
+            alerts_fingerprint(&s.alerts),
+            super::age_minute(),
+            || {
+                s.alerts
+                    .iter()
+                    .map(|a| {
+                        let (marker, style) = if a.viewed() {
+                            (Span::raw(" "), theme.dim())
+                        } else {
+                            (
+                                Span::styled(g.unread.to_string(), Style::new().fg(theme.accent)),
+                                theme.base().add_modifier(Modifier::BOLD),
+                            )
+                        };
+                        // XF carries the alert KIND in `action` (`quote`/`mention`/
+                        // `reaction`/`insert`/`award`/…); `content_type` is the CONTENT's
+                        // type (`post`/`trophy`/`user`/…) and never contains "quote" or
+                        // "mention" (issue #601).
+                        let action = a.action.to_ascii_lowercase();
+                        let kind_glyph = if action.contains("quote") {
+                            g.quote_alert
+                        } else if action.contains("mention") {
+                            g.mention
+                        } else {
+                            // Reaction/insert/award/etc. share the reply glyph — the
+                            // glyph set has no dedicated reaction mark.
+                            g.reply_alert
+                        };
+                        // `alert_text` is the server-rendered human-readable body (built
+                        // from the alert handler's push template); fall back to
+                        // `content_type action` for a payload that hasn't populated it.
+                        let body = if a.alert_text.is_empty() {
+                            format!("{} {}", a.content_type, a.action)
+                                .trim()
+                                .replace('_', " ")
+                        } else {
+                            a.alert_text.clone()
+                        };
+                        Line::from(vec![
+                            Span::raw(" "),
+                            marker,
+                            Span::raw(" "),
+                            Span::styled(format!("{kind_glyph} "), theme.dim()),
+                            Span::styled(a.username.clone(), style),
+                            Span::styled(format!("  {body} "), theme.dim()),
+                            Span::styled(fmt_age(a.event_date), theme.dim()),
+                        ])
+                    })
+                    .collect()
+            },
+        );
         rows.iter().map(|l| ListItem::new(l.clone())).collect()
     };
     let mut state = ListState::default().with_selected(Some(s.sel.min(s.alerts.len() - 1)));
@@ -1170,7 +1179,13 @@ pub fn render_conversation_view(
 
 pub fn new_conversation_key(s: &mut super::NewConversationState, key: KeyEvent) -> Action {
     if s.busy {
-        return Action::None;
+        // As `compose_key`: nothing is advertised while busy, and a key says
+        // why it did nothing.
+        return Action::Notice(if s.sending {
+            super::misc::SENDING_NOTICE.into()
+        } else {
+            "Resolving recipients\u{2026} one moment.".into()
+        });
     }
     // Any key MAY have edited the body, so any key bumps its version (#26) —
     // the same coarse contract `compose_key` uses.
@@ -1377,7 +1392,11 @@ impl NewConversationState {
     }
 }
 
-pub fn new_conversation_hints() -> Hints {
+pub fn new_conversation_hints(s: &super::NewConversationState) -> Hints {
+    // Busy (resolving recipients, then sending): no key works, none shown.
+    if s.busy {
+        return Hints::new(&[], 0);
+    }
     Hints::new(
         &[
             ("Enter", "next/send"),

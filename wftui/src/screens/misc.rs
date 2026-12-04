@@ -395,6 +395,12 @@ pub fn render_login(
     // blocks) and 5 (text) keep the mark, which is already drawn out of block
     // glyphs and reads better than a 16x7 half-block rendering would.
     let logo = s.images.pixels() && s.has_logo;
+    // Each frame measures the rows it draws: an Idle frame draws neither the
+    // link nor the paste field, and a stale row from the last flow put a
+    // click target (the expired link) on its `Error:` line and the caret on
+    // its screen.
+    s.url_line = None;
+    s.paste_line = None;
     let mut lines = if logo {
         login_logo_lines(theme, &s.site.brand, &s.stage)
     } else {
@@ -643,7 +649,9 @@ pub(crate) fn insert_bbcode_wrap(body: &mut String, cursor: &mut usize, tag: &st
 
 pub fn compose_key(s: &mut super::ComposeState, key: KeyEvent) -> Action {
     if s.busy {
-        return Action::None;
+        // Nothing is advertised while sending (`compose_hints`); say why a
+        // key did nothing rather than drop it silently.
+        return Action::Notice(SENDING_NOTICE.into());
     }
     // Any key MAY have edited the body, so any key bumps its version (#26):
     // over-bumping costs one locating walk, missing a bump would show stale
@@ -1032,7 +1040,16 @@ fn compose_move_vertical(s: &mut super::ComposeState, delta: isize) {
         .move_vertical(&mut s.body_cursor, &mut s.body_desired_col, delta);
 }
 
+/// What a busy composer answers any key with.
+pub(crate) const SENDING_NOTICE: &str = "Sending\u{2026} one moment.";
+
 pub fn compose_hints(s: &super::ComposeState) -> Hints {
+    // While the write is in flight no key works (`compose_key` answers
+    // every one with a notice), so none is advertised — the #658 rule the
+    // sign-in screen follows while it is busy.
+    if s.busy {
+        return Hints::new(&[], 0);
+    }
     let is_new_thread = matches!(s.target, Some(ComposeTarget::NewThread { .. }));
     let primary = if is_new_thread { "post thread" } else { "send" };
     let primary_short = if is_new_thread { "post" } else { "send" };
@@ -1954,18 +1971,13 @@ pub fn search_key(s: &mut super::SearchState, key: KeyEvent) -> Action {
         match key.code {
             KeyCode::Esc => Action::PopScreen,
             KeyCode::Char('i') => {
-                // `query` is a display label in member mode, not a search
-                // term — start from an empty field so Enter cannot submit it
-                // as one (issue #548).
-                if s.member.is_some() {
-                    s.query.clear();
-                }
-                s.input_mode = true;
-                s.active_field = 0;
-                s.query_cursor = s.query.chars().count();
+                edit_search_query(s);
                 Action::None
             }
-            KeyCode::Char('a') => {
+            // Not `a`: plain `a` is the global Alerts key whenever no field
+            // owns the keyboard, which here is always, so an `a` arm was
+            // unreachable and the advertised key opened the Inbox instead.
+            KeyCode::Char('u') => {
                 // The author field is a keyword-search filter; a member's own
                 // threads/posts are already one member's (issue #548).
                 if s.member.is_some() {
@@ -2159,11 +2171,30 @@ pub fn search_key(s: &mut super::SearchState, key: KeyEvent) -> Action {
                     Some(url) => Action::OpenUrl(url.clone()),
                     None => Action::None,
                 },
+                // Nothing to open: the empty list's own text says Enter
+                // searches, so Enter goes back to the query, as `i` does.
+                None if key.code == KeyCode::Enter => {
+                    edit_search_query(s);
+                    Action::None
+                }
                 None => Action::None,
             },
             _ => Action::None,
         }
     }
+}
+
+/// Put the keyboard back in the query field — `i`, and Enter on an empty
+/// result list.
+fn edit_search_query(s: &mut super::SearchState) {
+    // `query` is a display label in member mode, not a search term — start
+    // from an empty field so Enter cannot submit it as one (issue #548).
+    if s.member.is_some() {
+        s.query.clear();
+    }
+    s.input_mode = true;
+    s.active_field = 0;
+    s.query_cursor = s.query.chars().count();
 }
 
 /// The member-content screen's display label with its content word swapped:
@@ -2472,7 +2503,7 @@ const AUTHOR_VIEW: usize = 24;
 /// The chip row's dim right-hand hint, derived from state (issue #605): the
 /// constant `"t type · o order · Tab author"` used to show regardless of
 /// mode — `Tab` only switches fields once already typing (there is no Tab
-/// arm in the browse-mode key match at all; `a` is the real way in from
+/// arm in the browse-mode key match at all; `u` is the real way in from
 /// there), and member-content mode (issue #548) has neither an order toggle
 /// nor an author filter to reach.
 fn search_chip_hint(s: &super::SearchState) -> &'static str {
@@ -2481,7 +2512,7 @@ fn search_chip_hint(s: &super::SearchState) -> &'static str {
     } else if s.member.is_some() {
         "t threads/posts"
     } else {
-        "t type \u{b7} o order \u{b7} a author"
+        "t type \u{b7} o order \u{b7} u author"
     }
 }
 
@@ -2691,7 +2722,7 @@ pub fn render_search(
     } else if s.results.is_empty() {
         f.render_widget(
             Paragraph::new(Span::styled(
-                "No results (press i to edit query, a for author, Enter to search).".to_string(),
+                "No results (press i to edit query, u for author, Enter to search).".to_string(),
                 theme.dim(),
             )),
             sections[5],
@@ -3241,9 +3272,33 @@ mod tests {
         assert!(!screen.contains("No results"), "screen:\n{screen}");
     }
 
+    /// The chip row's keys are pressed on the results list, where no field
+    /// owns the keyboard, so `App::handle_key`'s global keys get them first:
+    /// naming one there (it said `a author`) advertises a key the screen can
+    /// never see. And with no results, Enter does what the empty list's
+    /// text says it does — back to the query.
+    #[test]
+    fn the_results_list_names_no_global_key_and_enter_on_nothing_edits_the_query() {
+        const GLOBAL_NAV: &[&str] = &["c", "a", "s", "/", "g", "G", ":", "?"];
+        let browse = super::super::SearchState::default();
+        for pair in search_chip_hint(&browse).split(" \u{b7} ") {
+            let key = pair.split_whitespace().next().unwrap_or("");
+            assert!(!GLOBAL_NAV.contains(&key), "chip names global key {key:?}");
+        }
+        let mut empty = super::super::SearchState::default();
+        assert!(matches!(
+            search_key(
+                &mut empty,
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)
+            ),
+            Action::None
+        ));
+        assert!(empty.input_mode && empty.active_field == 0);
+    }
+
     /// Issue #605: the chip row's right-hand hint was a constant
     /// (`"t type · o order · Tab author"`) regardless of mode — `Tab` has no
-    /// arm at all in the browse-mode key match (`a` is the real way to reach
+    /// arm at all in the browse-mode key match (`u` is the real way to reach
     /// the author field there), and member-content mode (issue #548) has
     /// neither an order toggle nor an author filter.
     #[test]
@@ -3251,7 +3306,7 @@ mod tests {
         let browse = super::super::SearchState::default();
         assert_eq!(
             search_chip_hint(&browse),
-            "t type \u{b7} o order \u{b7} a author"
+            "t type \u{b7} o order \u{b7} u author"
         );
 
         let input = super::super::SearchState {
@@ -3381,6 +3436,23 @@ mod tests {
         );
         assert_eq!(s.body, "    a");
         assert!(s.title.is_empty());
+    }
+
+    /// A composer that is sending advertises no key and answers every key
+    /// with a notice — never a silent no-op.
+    #[test]
+    fn a_busy_composer_answers_keys_out_loud() {
+        let mut s = super::super::ComposeState {
+            busy: true,
+            ..Default::default()
+        };
+        assert!(compose_hints(&s).keys.is_empty());
+        for key in [
+            KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL),
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+        ] {
+            assert!(matches!(compose_key(&mut s, key), Action::Notice(_)));
+        }
     }
 
     /// Issue #577: `compose_hints()` used to advertise `^A attach` in both
@@ -3948,11 +4020,11 @@ mod tests {
         assert_eq!(s.order, order, "the order flag must not move either");
         let act = search_key(
             &mut s,
-            KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE),
         );
         assert!(
             matches!(act, Action::Notice(_)),
-            "a must refuse in member mode"
+            "u must refuse in member mode"
         );
         assert!(!s.input_mode, "author editing stays closed in member mode");
         assert!(!search_hints(&s).keys.iter().any(|(k, _)| *k == "o"));
@@ -4852,6 +4924,50 @@ mod tests {
         // The drawn link is a window onto the head; no wrapped fragments.
         assert!(all.contains("https://forum.example.com"), "{all}");
         assert!(!all.contains("1111111111"), "the URL must not wrap: {all}");
+    }
+
+    /// The link row and the paste row are measured by the frame that draws
+    /// them, and an Idle frame draws neither. They were only ever set, so
+    /// after a failed sign-in (`LoginFailed` -> Idle, `url` kept) the Idle
+    /// frame still put a click target on the old link row — now the
+    /// `Error:` line, which opened the expired link — and a failed paste
+    /// left the terminal caret on the Idle screen.
+    #[test]
+    fn failed_login_leaves_no_link_hit_or_caret() {
+        let theme = Theme::truecolor();
+        for stage in [
+            LoginStage::Waiting {
+                mode: LoginMode::TuiLink,
+            },
+            LoginStage::Pasting {
+                mode: LoginMode::Paste,
+            },
+        ] {
+            let mut s = crate::screens::LoginState {
+                stage,
+                url: "https://windowsforum.com/tui-start/k7Qx2p".into(),
+                ..Default::default()
+            };
+            render_rows(100, 30, |f, area| {
+                render_login(&mut s, f, area, &theme, &UNICODE, &mut HitMap::default())
+            });
+            // What `Msg::LoginFailed` does to the screen.
+            s.stage = LoginStage::Idle;
+            s.error = Some("The sign-in link expired.".into());
+            let mut hits = HitMap::default();
+            render_rows(100, 30, |f, area| {
+                render_login(&mut s, f, area, &theme, &UNICODE, &mut hits)
+            });
+            for y in 0..30 {
+                for x in 0..100 {
+                    assert!(
+                        !matches!(hits.at(x, y), Some(crate::hit::Hit::Link(_))),
+                        "an Idle frame registered the old link at ({x}, {y})"
+                    );
+                }
+            }
+            assert!(s.url_line.is_none() && s.paste_line.is_none());
+        }
     }
 
     #[test]

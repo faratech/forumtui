@@ -27,6 +27,9 @@ use crate::glyph::Glyphs;
 use crate::hit::{Hit, HitMap};
 use crate::theme::Theme;
 
+/// The query line's `" › "` before the field.
+const QUERY_PREFIX_CELLS: usize = 3;
+
 /// Palette panel width (DESIGN.md / `Overlays.dc.html`: 60 cells).
 pub const PALETTE_WIDTH: u16 = 60;
 /// Result rows the palette shows at once.
@@ -223,6 +226,9 @@ pub struct Palette {
     pub cursor: usize,
     pub sel: usize,
     scroll: usize,
+    /// Match rows the last frame showed: `PALETTE_ROWS`, or fewer when the
+    /// body is short. Scrolling keeps the selection inside what is shown.
+    visible_rows: std::cell::Cell<usize>,
     items: Vec<Item>,
     /// `(index into items, matched char positions)`, best first.
     filtered: Vec<(usize, Vec<usize>)>,
@@ -239,6 +245,7 @@ impl Palette {
             cursor: 0,
             sel: 0,
             scroll: 0,
+            visible_rows: std::cell::Cell::new(PALETTE_ROWS),
             items,
             filtered: Vec::new(),
             asked: Vec::new(),
@@ -268,12 +275,13 @@ impl Palette {
     }
 
     fn clamp_scroll(&mut self) {
+        let rows = self.visible_rows.get().max(1);
         if self.sel < self.scroll {
             self.scroll = self.sel;
-        } else if self.sel >= self.scroll + PALETTE_ROWS {
-            self.scroll = self.sel + 1 - PALETTE_ROWS;
+        } else if self.sel >= self.scroll + rows {
+            self.scroll = self.sel + 1 - rows;
         }
-        if self.filtered.len() <= PALETTE_ROWS {
+        if self.filtered.len() <= rows {
             self.scroll = 0;
         }
     }
@@ -338,12 +346,14 @@ impl Palette {
             }
             KeyCode::Up => self.move_sel(-1),
             KeyCode::Down => self.move_sel(1),
-            KeyCode::PageUp => self.move_sel(-(PALETTE_ROWS as i32)),
-            KeyCode::PageDown => self.move_sel(PALETTE_ROWS as i32),
+            KeyCode::PageUp => self.move_sel(-(self.visible_rows.get().max(1) as i32)),
+            KeyCode::PageDown => self.move_sel(self.visible_rows.get().max(1) as i32),
             KeyCode::Home => self.cursor = 0,
             KeyCode::End => self.cursor = self.query.chars().count(),
-            KeyCode::Left => self.cursor = self.cursor.saturating_sub(1),
-            KeyCode::Right => self.cursor = (self.cursor + 1).min(self.query.chars().count()),
+            // By grapheme cluster, like every other field: by `char` the
+            // caret could stop inside `👍🏽` and split it.
+            KeyCode::Left => crate::editor::move_left(&self.query, &mut self.cursor),
+            KeyCode::Right => crate::editor::move_right(&self.query, &mut self.cursor),
             KeyCode::Backspace => {
                 if self.cursor > 0 {
                     crate::editor::delete_back(&mut self.query, &mut self.cursor);
@@ -436,9 +446,19 @@ impl Palette {
 
         // Row 0: the query line, with a block cursor (the terminal cursor is
         // never moved here — a second caret on the screen reads as a bug).
-        let before: String = self.query.chars().take(self.cursor).collect();
-        let at: String = self.query.chars().skip(self.cursor).take(1).collect();
-        let after: String = self.query.chars().skip(self.cursor + 1).collect();
+        // A single-line field: past its width the window follows the caret
+        // (`editor::hwindow`, as the file prompt), and the block covers the
+        // whole cluster under the caret.
+        let chars: Vec<char> = self.query.chars().collect();
+        let cursor = self.cursor.min(chars.len());
+        let field_w = w.saturating_sub(QUERY_PREFIX_CELLS);
+        let (start, _) = crate::editor::hwindow(&self.query, cursor, field_w);
+        let start = start.min(cursor);
+        let mut at_end = cursor;
+        crate::editor::move_right(&self.query, &mut at_end);
+        let before: String = chars[start..cursor].iter().collect();
+        let at: String = chars[cursor..at_end].iter().collect();
+        let after: String = chars[at_end..].iter().collect();
         let hit = hit_style(theme);
         let mut q = vec![
             Span::raw(" "),
@@ -471,6 +491,7 @@ impl Palette {
 
         // Rows 2..: the matches.
         let rows = (inner.height as usize).saturating_sub(2);
+        self.visible_rows.set(rows.clamp(1, PALETTE_ROWS));
         let mut lines: Vec<Line<'static>> = Vec::with_capacity(rows);
         for slot in 0..rows {
             let Some((idx, positions)) = self.filtered.get(self.scroll + slot) else {
@@ -1356,6 +1377,88 @@ mod tests {
             assert_eq!(p.resolve(key, &quick), PrefixEvent::Cancelled);
             assert!(!p.armed());
         }
+    }
+
+    /// The query line is a single-line field like the file prompt: past its
+    /// width it scrolls to keep the caret in view. It used to show the head
+    /// and clip the rest, so a long (or pasted) query hid the caret and
+    /// whatever was being typed.
+    #[test]
+    fn palette_long_query_keeps_caret_visible() {
+        let theme = Theme::truecolor();
+        let mut p = palette();
+        let query = format!("start{}TAILEND", "x".repeat(70));
+        for c in query.chars() {
+            press(&mut p, c);
+        }
+        let text = shot(120, 36, |f, body| {
+            p.render(
+                f,
+                body,
+                &theme,
+                &UNICODE,
+                &mut crate::hit::HitMap::default(),
+            )
+        })
+        .join("\n");
+        assert!(
+            text.contains("TAILEND"),
+            "the caret's end is off screen:\n{text}"
+        );
+    }
+
+    /// Left and Right step over a whole grapheme cluster, as in every other
+    /// field. By `char`, Left after `👍🏽` landed between the thumb and its
+    /// skin tone, and the next Backspace left a lone modifier.
+    #[test]
+    fn palette_left_steps_over_a_whole_cluster() {
+        let mut p = palette();
+        for c in ['a', '\u{1F44D}', '\u{1F3FD}'] {
+            press(&mut p, c);
+        }
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        p.key(key(KeyCode::Left));
+        assert_eq!(p.cursor, 1, "before the whole thumb, not inside it");
+        p.key(key(KeyCode::Right));
+        assert_eq!(p.cursor, 3);
+        p.key(key(KeyCode::Left));
+        p.key(key(KeyCode::Delete));
+        assert_eq!(p.query, "a");
+    }
+
+    /// On a short terminal the panel shows fewer rows than `PALETTE_ROWS`,
+    /// and the selection must scroll by what is shown: assuming eight let
+    /// ↓ walk the highlight off the bottom of a six-row list.
+    #[test]
+    fn palette_selection_stays_visible_on_short_body() {
+        let theme = Theme::truecolor();
+        let mut p = Palette::new(
+            (1..=9)
+                .map(|n| Item::forum(100 + n, format!("Forum number {n}")))
+                .collect(),
+        );
+        // A 13-row terminal: a 10-row body, so a 10-row panel, 6 rows of matches.
+        let draw = |p: &Palette| {
+            shot(80, 13, |f, body| {
+                p.render(
+                    f,
+                    body,
+                    &theme,
+                    &UNICODE,
+                    &mut crate::hit::HitMap::default(),
+                )
+            })
+            .join("\n")
+        };
+        draw(&p);
+        for _ in 0..7 {
+            p.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        }
+        let text = draw(&p);
+        assert!(
+            text.contains("Forum number 8"),
+            "the selection scrolled out of view:\n{text}"
+        );
     }
 
     /// The rendered screen, one `String` per row.

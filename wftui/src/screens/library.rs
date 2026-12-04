@@ -1317,34 +1317,36 @@ pub fn render_drafts(
     // Rows are built once per (width, data) and reused (#23) — the drafts list
     // is short, but it shares the thread list's cache so the shape stays one.
     let items: Vec<ListItem> = {
-        let rows = s.row_cache.get(w, drafts_fingerprint(&s.rows), || {
-            s.rows
-                .iter()
-                .map(|r| {
-                    let label = if r.label.is_empty() {
-                        "(untitled)".to_string()
-                    } else {
-                        r.label.clone()
-                    };
-                    let mut meta = fmt_age(r.saved_at);
-                    if !r.shared {
-                        // An edit has no XF draft to sync to, so say why this one is
-                        // not on the website rather than let it look like a failure.
-                        meta.push_str(" \u{b7} this device only");
-                    }
-                    let main = catalog_line(theme, &label, &meta, w);
-                    let preview = if r.preview.is_empty() {
-                        None
-                    } else {
-                        Some(Line::from(Span::styled(
-                            format!("   {}", truncate(&r.preview, w.saturating_sub(3))),
-                            theme.dim(),
-                        )))
-                    };
-                    (main, preview)
-                })
-                .collect()
-        });
+        let rows = s
+            .row_cache
+            .get(w, drafts_fingerprint(&s.rows), super::age_minute(), || {
+                s.rows
+                    .iter()
+                    .map(|r| {
+                        let label = if r.label.is_empty() {
+                            "(untitled)".to_string()
+                        } else {
+                            r.label.clone()
+                        };
+                        let mut meta = fmt_age(r.saved_at);
+                        if !r.shared {
+                            // An edit has no XF draft to sync to, so say why this one is
+                            // not on the website rather than let it look like a failure.
+                            meta.push_str(" \u{b7} this device only");
+                        }
+                        let main = catalog_line(theme, &label, &meta, w);
+                        let preview = if r.preview.is_empty() {
+                            None
+                        } else {
+                            Some(Line::from(Span::styled(
+                                format!("   {}", truncate(&r.preview, w.saturating_sub(3))),
+                                theme.dim(),
+                            )))
+                        };
+                        (main, preview)
+                    })
+                    .collect()
+            });
         rows.iter()
             .map(|(main, preview)| {
                 let mut lines = vec![main.clone()];

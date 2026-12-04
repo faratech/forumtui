@@ -1312,8 +1312,13 @@ impl App {
         // from process start to a painted screen. Written once, to the log
         // file (WFTUI_LOG=info); tests never set `PROCESS_START`.
         let mut first_frame_logged = false;
+        let mut minute = MinuteTick(screens::age_minute());
         loop {
             if self.expire_status_toast() {
+                dirty = true;
+            }
+            // Relative ages ("2m") move with the clock, not with any event.
+            if minute.crossed(screens::age_minute()) {
                 dirty = true;
             }
             if self.expire_session_recovery_timeout() {
@@ -3607,6 +3612,23 @@ fn resolve_profile_id(user_id: u32, found: Option<u32>) -> u32 {
     }
 }
 
+/// One repaint a minute, so rows that show relative ages ("now", "2m") move
+/// on a screen nobody touches. The idle loop draws only on input, messages,
+/// toasts and animation (#674), and the row caches key on the minute
+/// (`screens::age_minute`), but a new key is only seen by a frame that runs.
+struct MinuteTick(u64);
+
+impl MinuteTick {
+    /// True once per change of `minute`.
+    fn crossed(&mut self, minute: u64) -> bool {
+        if minute == self.0 {
+            return false;
+        }
+        self.0 = minute;
+        true
+    }
+}
+
 /// The list a NEW load of `node_id` is for: the topmost `ThreadList` — or
 /// Home's list pane — that is actually showing that forum. Every caller
 /// points a list at a node *before* calling `load_forum`.
@@ -5320,6 +5342,54 @@ mod tests {
         // The composer must be gone and the status must say so.
         assert!(!app.screens.iter().any(|s| matches!(s, Screen::Compose(_))));
         assert_eq!(app.status, "Message sent.");
+    }
+
+    /// The Search results list advertised `a author`, but plain `a` is a
+    /// global key (the Alerts inbox) whenever no field owns the keyboard —
+    /// which on Search is exactly the results list — so the author field
+    /// was unreachable and the advertised key opened the Inbox instead. The
+    /// author field is `u` there; `a` stays the Alerts key.
+    #[tokio::test]
+    async fn search_author_key_reaches_the_author_field_through_handle_key() {
+        let browse = || {
+            Screen::Search(screens::SearchState {
+                input_mode: false,
+                results: vec![common::models::SearchHit::default()],
+                ..Default::default()
+            })
+        };
+        let mut app = test_app();
+        app.me = Some(User {
+            user_id: 7,
+            username: "kemical".into(),
+            ..Default::default()
+        });
+        app.screens.push(screens::home_state(false));
+        app.screens.push(browse());
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE));
+        match app.screens.last() {
+            Some(Screen::Search(s)) => {
+                assert!(s.input_mode, "u must open the editor");
+                assert_eq!(s.active_field, 1, "on the author field");
+            }
+            _ => panic!("u must stay on Search"),
+        }
+
+        // `a` is still the global Alerts key from the results list.
+        app.screens.pop();
+        app.screens.push(browse());
+        app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        assert!(matches!(app.screens.last(), Some(Screen::Inbox(_))));
+    }
+
+    /// A screen nobody touches still repaints once a minute, so its relative
+    /// ages move: the loop draws only when something marks it dirty.
+    #[test]
+    fn event_loop_marks_dirty_on_minute_change() {
+        let mut tick = MinuteTick(100);
+        assert!(!tick.crossed(100));
+        assert!(tick.crossed(101));
+        assert!(!tick.crossed(101), "once per minute, not every iteration");
     }
 
     /// An overshot page's retry belongs to the view whose load overshot.

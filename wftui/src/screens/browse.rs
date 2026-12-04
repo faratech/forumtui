@@ -793,18 +793,23 @@ pub(crate) fn render_thread_panel(
         f.render_widget(Paragraph::new(thread_list_header(theme, gram, iw)), h);
     }
 
-    // Rows are built once per (width, data) and reused (#23): the pane shows
+    // Rows are built once per (width, data, layout, minute) and reused (#23): the pane shows
     // a few dozen, the list can hold hundreds, and while anything loads the
     // frames come eight a second. What is left per frame is the clone into
     // `ListItem`s — ratatui owns its widgets, so the borrow-free clone is the
     // cheapest shape it accepts.
     let items: Vec<ListItem> = {
-        let rows = s.row_cache.get(iw, threads_fingerprint(&s.threads), || {
-            s.threads
-                .iter()
-                .map(|t| thread_row(t, theme, g, &s.site, gram, iw))
-                .collect()
-        });
+        // The layout also depends on `gram` (from the terminal width, not
+        // `iw`) and the rows' relative ages on the clock.
+        let extra = (super::age_minute() << 1) | (gram == Grammar::Wide) as u64;
+        let rows = s
+            .row_cache
+            .get(iw, threads_fingerprint(&s.threads), extra, || {
+                s.threads
+                    .iter()
+                    .map(|t| thread_row(t, theme, g, &s.site, gram, iw))
+                    .collect()
+            });
         rows.iter().map(|l| ListItem::new(l.clone())).collect()
     };
     let mut state = ListState::default().with_selected(Some(s.sel.min(s.threads.len() - 1)));
@@ -893,6 +898,18 @@ pub fn home_key(s: &mut HomeState, key: KeyEvent) -> Action {
             Pane::List => Pane::Tree,
         };
         return Action::None;
+    }
+    // The list pane's own error says "Press r to retry". In the two-pane
+    // layout the keyboard is often still in the Forums pane, where `r`
+    // reloads the tree: with only the list in error, `r` retries the list.
+    if s.dual
+        && s.focus == Pane::Tree
+        && key.code == KeyCode::Char('r')
+        && key.modifiers.is_empty()
+        && s.list.error.is_some()
+        && s.tree.error.is_none()
+    {
+        return thread_list_key(&mut s.list, key);
     }
     match s.focus {
         Pane::Tree => {
@@ -3761,6 +3778,83 @@ mod tests {
             Rect::default(),
             "the hidden pane takes no wheel"
         );
+    }
+
+    /// In the two-pane Home the list pane's error says "Press r to retry",
+    /// but with the Forums pane focused (where the keyboard starts) `r`
+    /// reloaded the forum tree, and the list error stayed. With only the
+    /// list in error, `r` retries the list from either pane; a tree error
+    /// still owns `r` in the tree.
+    #[test]
+    fn home_r_retries_the_failed_list_from_the_tree_pane() {
+        let r = KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE);
+        let failed_list = || HomeState {
+            dual: true,
+            focus: Pane::Tree,
+            list: ThreadListState {
+                node_id: 4,
+                page: 2,
+                error: Some("HTTP 503".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut home = failed_list();
+        assert!(matches!(home_key(&mut home, r), Action::LoadForum(4, 2)));
+        assert!(home.list.loading && !home.tree.loading);
+
+        let mut home = failed_list();
+        home.tree.error = Some("HTTP 503".into());
+        assert!(matches!(home_key(&mut home, r), Action::LoadNodes));
+    }
+
+    /// Home's thread rows are laid out by a `Grammar` chosen from the whole
+    /// terminal's width, not the pane's, so the pane width alone does not
+    /// key them: a 78-column single pane and a 115-column two-pane Home both
+    /// give the list 76 inner cells, Narrow in one and Wide in the other. A
+    /// resize between the two reused the other layout's rows under the new
+    /// header.
+    #[test]
+    fn home_rows_rebuild_when_grammar_changes_at_equal_inner_width() {
+        let theme = Theme::truecolor();
+        let mut s = Screen::Home(HomeState {
+            list: ThreadListState {
+                node_id: 4,
+                threads: vec![Thread {
+                    thread_id: 1,
+                    title: "A thread".into(),
+                    username: "someone".into(),
+                    reply_count: 12,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            focus: Pane::List,
+            ..Default::default()
+        });
+        let draw = |s: &mut Screen, width: u16| {
+            let mut term = Terminal::new(TestBackend::new(width, 10)).expect("terminal");
+            term.draw(|f| {
+                s.render(
+                    f,
+                    f.area(),
+                    &theme,
+                    &UNICODE,
+                    &mut crate::hit::HitMap::default(),
+                );
+            })
+            .expect("draw");
+        };
+        let rebuilds = |s: &Screen| match s {
+            Screen::Home(h) => h.list.row_cache.rebuilds(),
+            _ => panic!("home"),
+        };
+        draw(&mut s, 78);
+        assert_eq!(rebuilds(&s), 1);
+        draw(&mut s, 115);
+        assert_eq!(rebuilds(&s), 2, "the Wide layout needs its own rows");
+        draw(&mut s, 115);
+        assert_eq!(rebuilds(&s), 2, "and keeps them while nothing changes");
     }
 
     /// The list panel's row cache (#23): an unchanged frame must not

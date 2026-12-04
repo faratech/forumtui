@@ -68,8 +68,12 @@ pub(crate) fn paint_selection_gutter(
 /// every frame — `truncate`, chip, width measure, pad — though only a pane's
 /// worth are on screen, and while anything loads those frames come eight a
 /// second. The cache holds the built rows keyed by everything that shapes
-/// them: the content width and a fingerprint of the data itself, so no
-/// mutation site can forget to invalidate — an in-place change moves the
+/// them: the content width, a fingerprint of the data itself, and `extra`
+/// for whatever else the renderer bakes in — the minute, because rows carry
+/// relative ages ("now", "2m") that otherwise froze until the data changed
+/// (`age_minute`), and on thread lists the column `Grammar`, which follows
+/// the terminal's width rather than the pane's. The data fingerprint means
+/// no mutation site can forget to invalidate — an in-place change moves the
 /// fingerprint the way a replacement would. Theme, glyphs and site take no
 /// part in the key on purpose: the theme and glyph set are fixed at start
 /// and the site is stamped identical every frame. `rebuild_count` is what
@@ -77,8 +81,15 @@ pub(crate) fn paint_selection_gutter(
 pub struct RowCache<R: Clone> {
     width: usize,
     fingerprint: u64,
+    extra: u64,
     rebuild_count: usize,
     rows: Vec<R>,
+}
+
+/// The clock's minute, for the `RowCache` key of rows that show relative
+/// ages: the finest rung `fmt_age` moves on is a minute ("2m" -> "3m").
+pub fn age_minute() -> u64 {
+    (time::OffsetDateTime::now_utc().unix_timestamp().max(0) / 60) as u64
 }
 
 impl<R: Clone> Default for RowCache<R> {
@@ -88,6 +99,7 @@ impl<R: Clone> Default for RowCache<R> {
         Self {
             width: 0,
             fingerprint: 0,
+            extra: 0,
             rebuild_count: 0,
             rows: Vec::new(),
         }
@@ -95,16 +107,23 @@ impl<R: Clone> Default for RowCache<R> {
 }
 
 impl<R: Clone> RowCache<R> {
-    /// The cached rows for `width` + `fingerprint`, rebuilt by `build` when
-    /// either moved. The fingerprint is a hash pass over the data — no
-    /// allocation — which is an order of magnitude cheaper than the
-    /// formatting it guards, and it cannot miss a change the way a
+    /// The cached rows for `width` + `fingerprint` + `extra`, rebuilt by
+    /// `build` when any of them moved. The fingerprint is a hash pass over
+    /// the data — no allocation — which is an order of magnitude cheaper
+    /// than the formatting it guards, and it cannot miss a change the way a
     /// hand-maintained version counter can.
-    fn get(&mut self, width: usize, fingerprint: u64, build: impl FnOnce() -> Vec<R>) -> &[R] {
-        if self.width != width || self.fingerprint != fingerprint {
+    fn get(
+        &mut self,
+        width: usize,
+        fingerprint: u64,
+        extra: u64,
+        build: impl FnOnce() -> Vec<R>,
+    ) -> &[R] {
+        if self.width != width || self.fingerprint != fingerprint || self.extra != extra {
             self.rows = build();
             self.width = width;
             self.fingerprint = fingerprint;
+            self.extra = extra;
             self.rebuild_count += 1;
         }
         &self.rows
@@ -1387,7 +1406,7 @@ impl Screen {
             Screen::Compose(s) => misc::compose_hints(s),
             Screen::Inbox(s) => social::inbox_hints(s),
             Screen::ConversationView(s) => social::conversation_view_hints(s),
-            Screen::NewConversation(_) => social::new_conversation_hints(),
+            Screen::NewConversation(s) => social::new_conversation_hints(s),
             Screen::Search(s) => misc::search_hints(s),
             Screen::Profile(_) => misc::profile_hints(),
             Screen::MediaGallery(s) => library::media_hints(s),
@@ -2017,6 +2036,25 @@ pub(crate) fn centered_box(area: Rect, width: u16, height: u16) -> Rect {
 #[allow(dead_code)]
 fn _keep_imports(u: &User, n: &Node, t: &Thread, p: &Post) {
     let _ = (u.user_id, n.node_id, t.thread_id, p.post_id);
+}
+
+#[cfg(test)]
+mod row_cache_tests {
+    use super::RowCache;
+
+    /// Rows that show relative ages are keyed on the minute: the same data
+    /// at the same width rebuilds when the clock moves on ("2m" -> "3m"),
+    /// and not within the minute.
+    #[test]
+    fn row_cache_rebuilds_when_the_minute_moves() {
+        let mut cache: RowCache<u8> = RowCache::default();
+        cache.get(40, 7, 1000, || vec![1]);
+        cache.get(40, 7, 1000, || vec![1]);
+        assert_eq!(cache.rebuilds(), 1);
+        cache.get(40, 7, 1001, || vec![2]);
+        assert_eq!(cache.rebuilds(), 2);
+        assert_eq!(cache.get(40, 7, 1001, || vec![3]), &[2]);
+    }
 }
 
 #[cfg(test)]
@@ -3024,6 +3062,40 @@ mod dispatch_tests {
                     })
                 },
                 skip: &["Tab"],
+            },
+            // While a write is in flight (the write gate's wait plus the
+            // request, up to minutes) the composers accept no key, so their
+            // bars must not advertise any: `^S`, `^O`, `^F`, `^Y` and `Tab`
+            // all stayed up and did nothing.
+            Case {
+                name: "Compose (sending)",
+                factory: || {
+                    Screen::Compose(ComposeState {
+                        target: Some(ComposeTarget::ThreadReply {
+                            thread_id: 1,
+                            thread_title: "A thread".into(),
+                        }),
+                        body: "draft".into(),
+                        busy: true,
+                        ..Default::default()
+                    })
+                },
+                skip: &[],
+            },
+            Case {
+                name: "NewConversation (sending)",
+                factory: || {
+                    Screen::NewConversation(NewConversationState {
+                        field: 2,
+                        recipients: "kemical".into(),
+                        title: "hi".into(),
+                        body: "hello".into(),
+                        busy: true,
+                        sending: true,
+                        ..Default::default()
+                    })
+                },
+                skip: &[],
             },
             Case {
                 name: "Search",
