@@ -63,13 +63,22 @@ class LinkController extends \XF\Api\Controller\AbstractController
 
 		try
 		{
-			$id = LinkStore::create($state, $challenge);
+			$id = LinkStore::create($state, $challenge, $this->request()->getIp());
 		}
 		catch (\WindowsForum\TuiLink\Service\LinkStoreException $e)
 		{
 			if ($e->codeName() === 'duplicate')
 			{
 				return $this->apiError(\XF::phrase('wf_tuilink.duplicate_state'), 'wf_tuilink_duplicate_state', null, 409);
+			}
+			if ($e->codeName() === 'rate_limited')
+			{
+				return $this->apiError(
+					\XF::phrase('oops_we_ran_into_some_problems'),
+					'wf_tuilink_rate_limited',
+					null,
+					429
+				);
 			}
 			return $this->apiError(\XF::phrase('wf_tuilink.busy'), 'wf_tuilink_busy', null, 503);
 		}

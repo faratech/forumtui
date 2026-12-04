@@ -32,11 +32,14 @@ final class LinkStore
 	private const LIVE_CAP = 1000;
 
 	/**
+	 * @param string $ip The registering client's address: its IPv4 address or
+	 *        IPv6 /64 (`budgetPrefix`) is the budget the link counts against.
 	 * @return string The new link id.
 	 * @throws \WindowsForum\TuiLink\Service\LinkStoreException On a full
-	 *         table (code "full") or a duplicate state (code "duplicate").
+	 *         table (code "full"), an address over its live-link budget (code
+	 *         "rate_limited") or a duplicate state (code "duplicate").
 	 */
-	public static function create(string $state, string $challenge): string
+	public static function create(string $state, string $challenge, string $ip): string
 	{
 		$db = self::db();
 		$db->delete(self::TABLE, 'expiry_date < ?', \XF::$time);
@@ -44,6 +47,22 @@ final class LinkStore
 		if ($live >= self::LIVE_CAP)
 		{
 			throw new LinkStoreException('full');
+		}
+		// The per-address budget the table enforces on its own, Redis or not.
+		// Without it (on every forum without SharedRedis, where
+		// `reserveRegisterSlot` grants everything) one client could fill
+		// LIVE_CAP and turn every member's sign-in into `wf_tuilink_busy`.
+		// Links whose code was already handed to a poll are finished
+		// sign-ins and do not count, so a shared NAT is not held to the TTL.
+		$bucket = self::budgetBucket($ip);
+		$mine = $db->fetchOne(
+			'SELECT COUNT(*) FROM ' . self::TABLE
+			. ' WHERE ip_bucket = ? AND expiry_date >= ? AND (code IS NULL OR code <> ?)',
+			[$bucket, \XF::$time, self::CONSUMED]
+		);
+		if ($mine >= self::REGISTER_LIMIT)
+		{
+			throw new LinkStoreException('rate_limited');
 		}
 		$id = \XF::generateRandomString(12);
 		try
@@ -56,6 +75,7 @@ final class LinkStore
 				'code' => null,
 				'denied' => 0,
 				'expiry_date' => \XF::$time + Config::TTL,
+				'ip_bucket' => $bucket,
 			]);
 		}
 		catch (\XF\Db\DuplicateKeyException $e)
@@ -143,10 +163,10 @@ final class LinkStore
 	/**
 	 * Reserves one /register slot for this IP (~10/hour, #766b). Best-effort:
 	 * with no Redis backend configured, or on a Redis error, the slot is
-	 * granted — this endpoint only mints a public relay row and PKCE makes
-	 * a flooded record useless, so availability of the login path wins over
-	 * the counter. LIVE_CAP still bounds the table either way. SharedRedis
-	 * exists only on windowsforum.com; other forums skip the counter.
+	 * granted, and the table's own per-address budget in `create()` (at most
+	 * REGISTER_LIMIT live links per IPv4 address or IPv6 /64) is what stands
+	 * between one client and LIVE_CAP. SharedRedis exists only on
+	 * windowsforum.com; other forums rely on the table budget alone.
 	 */
 	public static function reserveRegisterSlot(string $ip): bool
 	{
@@ -159,7 +179,7 @@ final class LinkStore
 		{
 			return true;
 		}
-		$key = 'wf_tuilink:reg:' . hash_hmac('sha256', self::budgetPrefix($ip), (string) \XF::config('globalSalt'));
+		$key = 'wf_tuilink:reg:' . self::budgetBucket($ip);
 		try
 		{
 			$count = (int) $redis->incr($key);
@@ -179,6 +199,12 @@ final class LinkStore
 		{
 			return true;
 		}
+	}
+
+	/** The stored, keyed form of an address's budget (`budgetPrefix`). */
+	public static function budgetBucket(string $ip): string
+	{
+		return hash_hmac('sha256', self::budgetPrefix($ip), (string) \XF::config('globalSalt'));
 	}
 
 	/**

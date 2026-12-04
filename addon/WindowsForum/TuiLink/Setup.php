@@ -35,6 +35,16 @@ class Setup extends AbstractSetup
 		});
 	}
 
+	/** 1.1.3 budgets live links per address in the table itself. */
+	public function upgrade1010370Step1(): void
+	{
+		$this->schemaManager()->alterTable('xf_wf_tuilink_link', function (Alter $table)
+		{
+			$table->addColumn('ip_bucket', 'varbinary', 64)->setDefault('');
+			$table->addKey(['ip_bucket', 'expiry_date']);
+		});
+	}
+
 	public function uninstallStep1(): void
 	{
 		$this->schemaManager()->dropTable('xf_wf_tuilink_link');
@@ -51,9 +61,11 @@ class Setup extends AbstractSetup
 			$table->addColumn('code', 'varbinary', 255)->nullable()->setDefault(null);
 			$table->addColumn('denied', 'tinyint', 3)->unsigned()->setDefault(0);
 			$table->addColumn('expiry_date', 'int')->unsigned();
+			$table->addColumn('ip_bucket', 'varbinary', 64)->setDefault('');
 			$table->addPrimaryKey('link_id');
 			$table->addUniqueKey('state_hash');
 			$table->addKey('expiry_date');
+			$table->addKey(['ip_bucket', 'expiry_date']);
 		});
 	}
 }

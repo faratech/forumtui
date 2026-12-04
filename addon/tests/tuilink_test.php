@@ -52,7 +52,7 @@ namespace {
 			$this->pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
 			$this->pdo->exec('CREATE TABLE xf_wf_tuilink_link (link_id BLOB PRIMARY KEY, state BLOB NOT NULL DEFAULT \'\',
 				state_hash BLOB NOT NULL UNIQUE, challenge BLOB NOT NULL, code BLOB DEFAULT NULL,
-				denied INTEGER NOT NULL DEFAULT 0, expiry_date INTEGER NOT NULL)');
+				denied INTEGER NOT NULL DEFAULT 0, expiry_date INTEGER NOT NULL, ip_bucket BLOB NOT NULL DEFAULT \'\')');
 		}
 
 		public function update($table, array $cols, $where, $params = [])
@@ -297,9 +297,12 @@ namespace {
 	require $GLOBALS['addonDir'] . '/Service/LinkStoreException.php';
 	require $GLOBALS['addonDir'] . '/Service/LinkStore.php';
 	require $GLOBALS['addonDir'] . '/Api/Controller/DraftController.php';
+	require $GLOBALS['addonDir'] . '/Api/Controller/AiController.php';
 
 	use WindowsForum\TuiLink\Service\LinkStore;
+	use WindowsForum\TuiLink\Service\LinkStoreException;
 	use WindowsForum\TuiLink\Api\Controller\DraftController;
+	use WindowsForum\TuiLink\Api\Controller\AiController;
 
 	$failures = 0;
 	function check($ok, $what)
@@ -329,7 +332,7 @@ namespace {
 
 	// forumtui#134: a consumed code is never re-attached by a replayed /tui-done.
 	run('a consumed code cannot be re-armed', function () {
-		$id = LinkStore::create(str_repeat('s', 16), str_repeat('c', 43));
+		$id = LinkStore::create(str_repeat('s', 16), str_repeat('c', 43), '192.0.2.1');
 		check(LinkStore::attachCode($id, 'code-1'), 'first attach');
 		check(LinkStore::get($id)['code'] === 'code-1', 'the code is waiting');
 		check(LinkStore::consumeCode($id, 'code-1'), 'the poll consumes it');
@@ -337,7 +340,7 @@ namespace {
 		check(empty(LinkStore::get($id)['code']), 'the next poll still finds no code');
 		check(LinkStore::isConsumed($id), 'the record says it was consumed');
 		check(!LinkStore::consumeCode($id, 'code-1'), 'and cannot be consumed twice');
-		$fresh = LinkStore::create(str_repeat('t', 16), str_repeat('c', 43));
+		$fresh = LinkStore::create(str_repeat('t', 16), str_repeat('c', 43), '192.0.2.1');
 		check(!LinkStore::isConsumed($fresh), 'a fresh record is not consumed');
 		check(LinkStore::attachCode($fresh, 'a') && LinkStore::attachCode($fresh, 'b'), 'before consumption a re-approval may replace the code');
 	});
@@ -418,6 +421,47 @@ namespace {
 		check(count($keys) === 51 && in_array('thread-1', $keys, true), 'with conversation:read both kinds come back (' . count($keys) . ')');
 		XF::$scopes = [];
 		check((act($w, [], 'Get')['drafts'] ?? null) === [], 'no read scope, no drafts');
+	});
+
+	// forumtui: without SharedRedis (every forum but windowsforum.com) the
+	// per-address budget was skipped, so one client could fill LIVE_CAP and
+	// turn every member's relay sign-in into wf_tuilink_busy. The table now
+	// budgets live links per IPv4 address or IPv6 /64 on its own.
+	run('without Redis one address holds at most REGISTER_LIMIT live links', function () {
+		WindowsForum\SharedRedis::$redis = null;
+		$create = fn($state, $ip) => LinkStore::create(str_pad($state, 16, '-'), str_repeat('c', 43), $ip);
+		$refused = function ($state, $ip) use ($create) {
+			try { $create($state, $ip); return false; }
+			catch (LinkStoreException $e) { return $e->codeName() === 'rate_limited'; }
+		};
+		$ids = [];
+		for ($i = 0; $i < LinkStore::REGISTER_LIMIT; $i++) { $ids[] = $create("v4-$i", '198.51.100.7'); }
+		check($refused('v4-over', '198.51.100.7'), 'the next live link from that IPv4 address is refused');
+		for ($i = 0; $i < LinkStore::REGISTER_LIMIT; $i++) { $create("v6-$i", "2001:db8:1:2::$i"); }
+		check($refused('v6-over', '2001:db8:1:2:ffff::1'), 'one /64 is one budget');
+		check(is_string($create('other', '203.0.113.20')), 'another address still registers');
+		check(is_string($create('other-64', '2001:db8:1:3::1')), 'and so does another /64');
+		check(LinkStore::attachCode($ids[0], 'code') && LinkStore::consumeCode($ids[0], 'code'), 'one sign-in completes');
+		check(is_string($create('after-consume', '198.51.100.7')), 'a completed sign-in frees its slot');
+		XF::$time += 601;
+		check(is_string($create('after-expiry', '198.51.100.7')), 'expired links free theirs');
+	});
+
+	// forumtui: the AI relay cut history items by byte, which can split a
+	// UTF-8 character; json_encode then returned false and an empty body
+	// was signed and forwarded.
+	run('AI history items are cut on a character boundary and stay encodable', function () {
+		$item = str_repeat('a', 3999) . "\u{e9}" . 'tail';
+		$out = AiController::historyItems([['role' => 'user', 'content' => $item]]);
+		check(count($out) === 1 && strlen($out[0]['content']) <= 4000, 'kept, within the cap');
+		check(mb_check_encoding($out[0]['content'], 'UTF-8'), 'still valid UTF-8');
+		check(json_encode(['history' => $out]) !== false, 'and encodable');
+		$out = AiController::historyItems([
+			['role' => 'assistant', 'content' => "ok\xff"],
+			['role' => 'system', 'content' => 'no'],
+			['role' => 'user', 'content' => 'fine'],
+		]);
+		check(array_column($out, 'content') === ['fine'], 'invalid UTF-8 and foreign roles are dropped');
 	});
 
 	echo $failures ? "$failures failure(s)\n" : "all passed\n";

@@ -85,19 +85,7 @@ class AiController extends \XF\Api\Controller\AbstractController
 		// chat.php answers `history_required` (409) when it has lost a
 		// conversation the client still remembers; the client resends once
 		// with the transcript, exactly as the web client does.
-		$history = [];
-		foreach (array_slice($this->filter('history', 'array'), -self::MAX_HISTORY_ITEMS) AS $item)
-		{
-			if (!is_array($item) || !in_array($item['role'] ?? '', ['user', 'assistant'], true))
-			{
-				continue;
-			}
-			$content = substr(trim((string) ($item['content'] ?? '')), 0, self::MAX_HISTORY_ITEM_BYTES);
-			if ($content !== '')
-			{
-				$history[] = ['role' => $item['role'], 'content' => $content];
-			}
-		}
+		$history = self::historyItems($this->filter('history', 'array'));
 		if ($history)
 		{
 			$body['history'] = $history;
@@ -124,6 +112,37 @@ class AiController extends \XF\Api\Controller\AbstractController
 
 		$this->pump($response->getBody());
 		exit;
+	}
+
+	/**
+	 * The transcript a client resends after `history_required`: the last
+	 * MAX_HISTORY_ITEMS user/assistant turns, each cut to
+	 * MAX_HISTORY_ITEM_BYTES on a character boundary. A byte `substr` could
+	 * split a UTF-8 character, and `json_encode` then failed and an empty
+	 * body was signed and forwarded; an item that is not UTF-8 at all is
+	 * dropped for the same reason.
+	 */
+	public static function historyItems(array $raw): array
+	{
+		$history = [];
+		foreach (array_slice($raw, -self::MAX_HISTORY_ITEMS) AS $item)
+		{
+			if (!is_array($item) || !in_array($item['role'] ?? '', ['user', 'assistant'], true))
+			{
+				continue;
+			}
+			$content = trim((string) ($item['content'] ?? ''));
+			if (!mb_check_encoding($content, 'UTF-8'))
+			{
+				continue;
+			}
+			$content = mb_strcut($content, 0, self::MAX_HISTORY_ITEM_BYTES, 'UTF-8');
+			if ($content !== '')
+			{
+				$history[] = ['role' => $item['role'], 'content' => $content];
+			}
+		}
+		return $history;
 	}
 
 	/**
@@ -160,6 +179,16 @@ class AiController extends \XF\Api\Controller\AbstractController
 	protected function forward(array $body, $stream, $turnId = null)
 	{
 		$raw = json_encode($body, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+		// Never sign and forward an empty body: refuse what cannot be encoded.
+		if ($raw === false)
+		{
+			throw $this->exception($this->apiError(
+				'The request could not be encoded.',
+				'wf_tui_ai_invalid_payload',
+				null,
+				400
+			));
+		}
 		$host = parse_url((string) \XF::options()->boardUrl, PHP_URL_HOST) ?: 'windowsforum.com';
 		$headers = [
 			'Host' => $host,
