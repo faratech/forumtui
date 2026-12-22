@@ -222,6 +222,7 @@ fn main() -> std::process::ExitCode {
             needs_setup,
         ))
     }));
+    finish(rt);
     match result {
         Ok(code) => code.into(),
         Err(panic) => {
@@ -235,6 +236,16 @@ fn main() -> std::process::ExitCode {
             std::process::ExitCode::FAILURE
         }
     }
+}
+
+/// How long the exit waits for work that is still running.
+const EXIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Stop the runtime. Dropping it waits for every blocking call that has
+/// started, and a system name lookup cannot be cancelled: with a dead DNS
+/// server the shell prompt came back many seconds after `q` (#212).
+fn finish(rt: tokio::runtime::Runtime) {
+    rt.shutdown_timeout(EXIT_LIMIT);
 }
 
 /// The bytes the sign-in screen may draw as a picture. The built-in site's
@@ -264,5 +275,32 @@ fn site_logo(site: &common::site::SiteConfig) -> Option<std::sync::Arc<[u8]>> {
         },
         None if site.is_builtin() => images::embedded_logo(),
         None => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// #212: a system name lookup runs on a blocking thread and cannot be
+    /// cancelled; with a dead DNS server it held the shell prompt back for
+    /// as long as it took.
+    #[test]
+    fn a_blocking_task_does_not_hold_up_the_exit() {
+        let rt = tokio::runtime::Runtime::new().expect("runtime");
+        let (started, running) = std::sync::mpsc::channel();
+        rt.spawn_blocking(move || {
+            started.send(()).ok();
+            std::thread::sleep(Duration::from_secs(12));
+        });
+        running.recv().expect("the lookup is running");
+        let at = Instant::now();
+        finish(rt);
+        assert!(
+            at.elapsed() < Duration::from_secs(6),
+            "the exit waited {:?}",
+            at.elapsed()
+        );
     }
 }
