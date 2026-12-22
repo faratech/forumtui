@@ -451,66 +451,158 @@ fn apply_frame(frame: &Frame, c: &mut FrameCounts, on: bool) {
     }
 }
 
+/// The open tags, innermost last. A closing tag takes the innermost frame of
+/// its own kind from wherever that sits, so the stack also keeps where the
+/// frames of each kind are: looking for one through the whole stack made a
+/// post of crossed or unmatched tags cost the square of its length (#195).
+#[derive(Default)]
+struct Frames {
+    /// `None` where a frame was closed out of order. Never the last entry.
+    frames: Vec<Option<Frame>>,
+    /// For each `Kind`, the positions of its open frames, in order.
+    open: [Vec<usize>; Kind::COUNT],
+}
+
+impl Frames {
+    fn push(&mut self, frame: Frame) {
+        self.open[Kind::of(&frame) as usize].push(self.frames.len());
+        self.frames.push(Some(frame));
+    }
+
+    /// Close the innermost frame `[/name]` matches. The frames above it are
+    /// unclosed inner tags and stay.
+    fn take(&mut self, name: &str) -> Option<Frame> {
+        let kind = *Kind::closed_by(name)
+            .iter()
+            .max_by_key(|kind| self.open[**kind as usize].last())?;
+        let at = self.open[kind as usize].pop()?;
+        let frame = self.frames[at].take();
+        while self.frames.last().is_some_and(Option::is_none) {
+            self.frames.pop();
+        }
+        frame
+    }
+
+    /// The innermost open list, which numbers the next item.
+    fn list(&mut self) -> Option<&mut ListKind> {
+        let at = *self.open[Kind::List as usize].last()?;
+        match self.frames[at].as_mut() {
+            Some(Frame::List(kind)) => Some(kind),
+            _ => None,
+        }
+    }
+}
+
 /// Push a frame and keep the counters and the mirrored `Style` in step.
-fn push_frame(stack: &mut Vec<Frame>, c: &mut FrameCounts, style: &mut Style, frame: Frame) {
+fn push_frame(stack: &mut Frames, c: &mut FrameCounts, style: &mut Style, frame: Frame) {
     apply_frame(&frame, c, true);
     *style = Style::from_counts(c);
     stack.push(frame);
 }
 
 /// Pop the innermost frame matching the closing tag name; false if none.
-/// Frames above the match are unclosed inner tags and stay, exactly as
-/// before — only the matched frame's contribution is reversed (#622).
+/// Only the matched frame's contribution is reversed (#622).
 fn pop_matching(
-    stack: &mut Vec<Frame>,
+    stack: &mut Frames,
     c: &mut FrameCounts,
     style: &mut Style,
     links: &mut Vec<String>,
     name: &str,
 ) -> bool {
-    match stack.iter().rposition(|f| is_closer(name, f)) {
-        Some(pos) => {
-            let frame = stack.remove(pos);
-            if matches!(frame, Frame::Link(_)) {
-                links.pop();
-            }
-            apply_frame(&frame, c, false);
-            *style = Style::from_counts(c);
-            true
-        }
-        None => false,
+    let Some(frame) = stack.take(name) else {
+        return false;
+    };
+    if matches!(frame, Frame::Link(_)) {
+        links.pop();
     }
+    apply_frame(&frame, c, false);
+    *style = Style::from_counts(c);
+    true
 }
 
-#[allow(clippy::match_like_matches_macro)] // the old nested fn, moved as-is
-fn is_closer(name: &str, f: &Frame) -> bool {
-    match (name, f) {
-        ("b", Frame::Bold)
-        | ("i", Frame::Italic)
-        | ("u", Frame::Underline)
-        | ("s" | "strike", Frame::Strike)
-        | ("sub" | "sup", Frame::Italic | Frame::Bold)
-        // #702 gave highlight its own frame; the closer table still paired
-        // the name with Italic/Bold, so `[/HIGHLIGHT]` could never pop it —
-        // it printed literally (leaking highlight to end of post) or stole
-        // an enclosing bold/italic frame instead (#42).
-        | ("highlight", Frame::Highlight)
-        | ("list", Frame::List(_))
-        | ("spoiler" | "ispoiler", Frame::Spoiler)
-        | ("icode" | "inlinecode", Frame::InlineCode)
-        | ("code", Frame::RichCode)
-        | ("heading" | "h1" | "h2" | "h3", Frame::Heading(_))
-        | ("color", Frame::Color(_))
-        | ("size", Frame::Size(_))
-        | ("font", Frame::Font(_))
-        | ("left" | "center" | "right" | "justify" | "indent", Frame::Align(_))
-        | ("url" | "email" | "post" | "thread", Frame::Link(_))
-        | ("table", Frame::Table)
-        | ("tr", Frame::TableRow)
-        | ("th", Frame::TableHeader)
-        | ("td", Frame::TableCell) => true,
-        ("quote", Frame::Quote { .. }) => true,
-        _ => false,
+/// What a closing tag looks for.
+#[derive(Debug, Clone, Copy)]
+enum Kind {
+    Bold,
+    Italic,
+    Underline,
+    Strike,
+    Quote,
+    List,
+    Spoiler,
+    InlineCode,
+    RichCode,
+    Heading,
+    Color,
+    Highlight,
+    Size,
+    Font,
+    Align,
+    Link,
+    Table,
+    TableRow,
+    TableHeader,
+    TableCell,
+}
+
+impl Kind {
+    const COUNT: usize = Kind::TableCell as usize + 1;
+
+    fn of(frame: &Frame) -> Kind {
+        match frame {
+            Frame::Bold => Kind::Bold,
+            Frame::Italic => Kind::Italic,
+            Frame::Underline => Kind::Underline,
+            Frame::Strike => Kind::Strike,
+            Frame::Quote { .. } => Kind::Quote,
+            Frame::List(_) => Kind::List,
+            Frame::Spoiler => Kind::Spoiler,
+            Frame::InlineCode => Kind::InlineCode,
+            Frame::RichCode => Kind::RichCode,
+            Frame::Heading(_) => Kind::Heading,
+            Frame::Color(_) => Kind::Color,
+            Frame::Highlight => Kind::Highlight,
+            Frame::Size(_) => Kind::Size,
+            Frame::Font(_) => Kind::Font,
+            Frame::Align(_) => Kind::Align,
+            Frame::Link(_) => Kind::Link,
+            Frame::Table => Kind::Table,
+            Frame::TableRow => Kind::TableRow,
+            Frame::TableHeader => Kind::TableHeader,
+            Frame::TableCell => Kind::TableCell,
+        }
+    }
+
+    /// The kinds of frame `[/name]` closes.
+    fn closed_by(name: &str) -> &'static [Kind] {
+        match name {
+            "b" => &[Kind::Bold],
+            "i" => &[Kind::Italic],
+            "u" => &[Kind::Underline],
+            "s" | "strike" => &[Kind::Strike],
+            "sub" | "sup" => &[Kind::Italic, Kind::Bold],
+            // #702 gave highlight its own frame; the closer table still paired
+            // the name with Italic/Bold, so `[/HIGHLIGHT]` could never pop it —
+            // it printed literally (leaking highlight to end of post) or stole
+            // an enclosing bold/italic frame instead (#42).
+            "highlight" => &[Kind::Highlight],
+            "quote" => &[Kind::Quote],
+            "list" => &[Kind::List],
+            "spoiler" | "ispoiler" => &[Kind::Spoiler],
+            "icode" | "inlinecode" => &[Kind::InlineCode],
+            "code" => &[Kind::RichCode],
+            "heading" | "h1" | "h2" | "h3" => &[Kind::Heading],
+            "color" => &[Kind::Color],
+            "size" => &[Kind::Size],
+            "font" => &[Kind::Font],
+            "left" | "center" | "right" | "justify" | "indent" => &[Kind::Align],
+            "url" | "email" | "post" | "thread" => &[Kind::Link],
+            "table" => &[Kind::Table],
+            "tr" => &[Kind::TableRow],
+            "th" => &[Kind::TableHeader],
+            "td" => &[Kind::TableCell],
+            _ => &[],
+        }
     }
 }
 
@@ -598,7 +690,10 @@ pub fn decode_html_entities(input: &str) -> String {
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         let after_amp = &rest[amp + 1..];
-        if let Some(semi) = after_amp.find(';') {
+        // No entity is longer than this, and a far `;` is not worth walking
+        // to from every `&` in front of it (#195).
+        const LONGEST: usize = 32;
+        if let Some(semi) = after_amp.bytes().take(LONGEST).position(|b| b == b';') {
             let entity = &after_amp[..semi];
             let decoded: Option<Cow<'static, str>> = match entity {
                 "amp" => Some("&".into()),
@@ -726,13 +821,10 @@ fn ends_with_newline(chunks: &[Chunk]) -> bool {
     })
 }
 
-fn emit_list_marker(out: &mut Vec<Chunk>, stack: &mut [Frame], style: Style) {
-    let marker = if let Some(Frame::List(kind)) =
-        stack.iter_mut().rev().find(|f| matches!(f, Frame::List(_)))
-    {
-        kind.next_marker()
-    } else {
-        "• ".to_string()
+fn emit_list_marker(out: &mut Vec<Chunk>, stack: &mut Frames, style: Style) {
+    let marker = match stack.list() {
+        Some(kind) => kind.next_marker(),
+        None => "• ".to_string(),
     };
     let mut st = style;
     st.bold = true;
@@ -752,7 +844,7 @@ pub fn render(src: &str) -> Vec<Chunk> {
 pub fn render_at(src: &str, origin: &str) -> Vec<Chunk> {
     let origin = origin.trim_end_matches('/');
     let mut out: Vec<Chunk> = Vec::new();
-    let mut stack: Vec<Frame> = Vec::new();
+    let mut stack = Frames::default();
     // Incremental style mirror of `stack` (#622): O(1) push/pop instead of
     // an O(depth) walk per emitted chunk, which is what let the frame-depth
     // cap go.
@@ -770,7 +862,7 @@ pub fn render_at(src: &str, origin: &str) -> Vec<Chunk> {
     // whole body, and the old per-run chunks gave every run its own [n]
     // marker. `None` = no link frame open.
     let mut misses = CloseMisses::default();
-    let mut brackets = CloseBracket::default();
+    let mut scan = TagScan::new(src);
     let mut rest = src;
 
     'outer: while !rest.is_empty() {
@@ -787,7 +879,7 @@ pub fn render_at(src: &str, origin: &str) -> Vec<Chunk> {
         }
 
         // Try to parse a tag at position 0.
-        match parse_tag(src, rest, &mut brackets) {
+        match parse_tag(rest, &mut scan) {
             Some(TagEvent::Open { name, value, len }) => {
                 let raw_tag = &rest[..len];
                 rest = &rest[len..];
@@ -1310,24 +1402,14 @@ pub fn render_at(src: &str, origin: &str) -> Vec<Chunk> {
 /// is recorded as an altered quote.
 pub fn strip_quote_blocks(src: &str) -> String {
     let bytes = src.as_bytes();
-    // Every `]` offset, precomputed once: `tag_at`'s fallbacks resolve
-    // through this with a binary search, so a hostile bracket-dense post
-    // cannot turn the strip pass quadratic the way an uncapped `find` per
-    // bracket could (#85) — the same trick the render path's memoized
-    // CloseBracket uses.
-    let closes: Vec<usize> = bytes
-        .iter()
-        .enumerate()
-        .filter(|(_, b)| **b == b']')
-        .map(|(i, _)| i)
-        .collect();
+    let mut scan = TagScan::new(src);
     let mut out = String::with_capacity(src.len());
     let mut i = 0usize;
     let mut depth = 0usize;
     let mut plain_tag: Option<String> = None;
     while i < bytes.len() {
         if bytes[i] == b'['
-            && let Some((end, closing, name)) = tag_at(src, i, &closes)
+            && let Some((end, closing, name)) = tag_at(i, &mut scan)
         {
             let mut keep = depth == 0;
             if let Some(plain) = &plain_tag {
@@ -1405,10 +1487,11 @@ fn quote_plain_tag(tag: &str, name: &str) -> bool {
 /// not close the tag (the terminator is `"]`), and in the attribute form
 /// the first `]` outside a quoted value ends it — so the strip pass and
 /// the parser can never disagree about where a `[QUOTE=…]` block ends (#43).
-fn tag_at(src: &str, at: usize, closes: &[usize]) -> Option<(usize, bool, String)> {
+fn tag_at(at: usize, scan: &mut TagScan) -> Option<(usize, bool, String)> {
     /// Longest tag body we will look through for its terminator, matching
     /// the render path's cap.
     const TAG_BODY_SCAN: usize = 4096;
+    let src = scan.src;
     let bytes = src.as_bytes();
     let mut i = at + 1;
     let closing = bytes.get(i) == Some(&b'/');
@@ -1423,15 +1506,9 @@ fn tag_at(src: &str, at: usize, closes: &[usize]) -> Option<(usize, bool, String
         return None;
     }
     let name = src[name_start..i].to_ascii_lowercase();
-    // The first `]` at or after `i`, from the caller's precomputed offsets —
-    // the same fallback the render path's memoized CloseBracket resolves
-    // to, O(log n) per probe (#85). Byte scanning is safe: `"`, `'`, `]`
-    // and `[` are ASCII and never appear inside a multi-byte UTF-8
-    // sequence.
-    let plain_close = || -> Option<usize> {
-        let idx = closes.partition_point(|&p| p < i);
-        closes.get(idx).map(|&p| p + 1)
-    };
+    // Every fallback ends at the first `]` at or after `i`, like the render
+    // path's. Byte scanning is safe: `"`, `'`, `]` and `[` are ASCII and
+    // never appear inside a multi-byte UTF-8 sequence.
     let end = match bytes.get(i) {
         Some(b']') => i + 1,
         Some(b'=') if matches!(bytes.get(i + 1), Some(b'"' | b'\'')) => {
@@ -1446,7 +1523,7 @@ fn tag_at(src: &str, at: usize, closes: &[usize]) -> Option<(usize, bool, String
                 .windows(2)
                 .position(|w| w[0] == delim && w[1] == b']')
                 .map(|p| start + p + 2)
-                .or_else(plain_close)?
+                .or_else(|| scan.bracket(i).map(|p| p + 1))?
         }
         Some(b'=') => {
             // Unquoted value form — `[QUOTE=Trouble; 235284]`, the classic
@@ -1454,21 +1531,21 @@ fn tag_at(src: &str, at: usize, closes: &[usize]) -> Option<(usize, bool, String
             // and accepts anything between, brackets included (#84 — a
             // `[` refusal here disagreed with parse_tag and left such
             // quotes nested).
-            plain_close()?
+            scan.bracket(i)? + 1
         }
         Some(b) if b.is_ascii_whitespace() => {
             // Attribute form: the first `]` outside a quoted value, capped
             // like the render path (#615). An attribute form with no
             // `key=` option is literal text, not a tag — the render path's
-            // own #616 rule, which the strip pass mirrors. The cap
-            // fallback's plain find is unit-converted to the inclusive
-            // index the `+ 1` below expects (plain_close is already the
-            // exclusive end) — audit r6 #821.
-            let close = match scan_attr_close(bytes, i, TAG_BODY_SCAN) {
-                Some(idx) => idx,
-                None => plain_close()?.saturating_sub(1),
+            // own #616 rule, which the strip pass mirrors.
+            let option = scan.option(i)?;
+            let close = if option < i + TAG_BODY_SCAN {
+                scan_attr_close(bytes, i, TAG_BODY_SCAN)
+            } else {
+                None
             };
-            if !has_tag_option(&src[i..close]) {
+            let close = close.or_else(|| scan.bracket(i))?;
+            if option >= close {
                 return None;
             }
             close + 1
@@ -1477,8 +1554,7 @@ fn tag_at(src: &str, at: usize, closes: &[usize]) -> Option<(usize, bool, String
     };
     // parse_tag refuses an inner carrying a newline — a tag that spans
     // lines is literal text, and the strip pass agrees.
-    let inner = &bytes[name_start..end - 1];
-    if inner.contains(&b'\n') || inner.contains(&b'\r') {
+    if scan.line_end(name_start).is_some_and(|eol| eol < end - 1) {
         return None;
     }
     Some((end, closing, name))
@@ -1559,9 +1635,10 @@ enum TagEvent {
 /// `]` exactly as before. The scan for `"]` is capped so a hostile unterminated
 /// quote cannot make the parse quadratic; past the cap it falls back to the
 /// first `]`, which is what this function always used to return.
-fn tag_close(src: &str, s: &str, brackets: &mut CloseBracket) -> Option<usize> {
+fn tag_close(s: &str, scan: &mut TagScan) -> Option<usize> {
     /// Longest quoted option value we will look through for the closing `"]`.
     const QUOTED_VALUE_SCAN: usize = 4096;
+    let at = scan.at(s);
     let bytes = s.as_bytes();
     let mut i = 1;
     while i < bytes.len() {
@@ -1602,10 +1679,13 @@ fn tag_close(src: &str, s: &str, brackets: &mut CloseBracket) -> Option<usize> {
                 // first `]` OUTSIDE a quoted value — XF's attribute regex
                 // allows `]` inside `"`/`'` quotes, and the news bot writes
                 // alt text containing `[ICODE]…[/ICODE]`. The plain first-`]`
-                // find ended such tags inside the alt text (#615). The memo
-                // pre-check keeps bracket-dense posts with no `]` at all
-                // from paying the scan per bracket.
-                if brackets.find(src, s).is_some()
+                // find ended such tags inside the alt text (#615). Without
+                // an option in reach it is no tag whichever `]` ends it, so
+                // a bracket-dense post does not pay the scan per bracket.
+                if scan.bracket(at).is_some()
+                    && scan
+                        .option(at + i)
+                        .is_some_and(|eq| eq < at + i + QUOTED_VALUE_SCAN)
                     && let Some(pos) = scan_attr_close(bytes, i, QUOTED_VALUE_SCAN)
                 {
                     return Some(pos);
@@ -1615,9 +1695,7 @@ fn tag_close(src: &str, s: &str, brackets: &mut CloseBracket) -> Option<usize> {
         }
         i += 1;
     }
-    // The memo speaks in src-absolute offsets (so a hit survives the render
-    // loop's forward motion); tag_close's contract is relative to `s`.
-    brackets.find(src, s).map(|abs| abs - (src.len() - s.len()))
+    scan.bracket(at).map(|abs| abs - at)
 }
 
 /// First `]` at or after `from` that sits outside a quoted attribute value,
@@ -1643,50 +1721,108 @@ fn scan_attr_close(bytes: &[u8], from: usize, cap: usize) -> Option<usize> {
     None
 }
 
-/// Per-render memo of the last `first-']'-at-or-after` scan.
-///
-/// `tag_close` ends in `find(']')` for every `[` whose tag does not parse
-/// outright (`[url="` with the closing `']` truncated off a paste: the quote
-/// scan caps at 4096 bytes and then still needs the fallback find). Each
-/// such find walks to the next `]` or end of input, and the render loop
-/// probes once per bracket, so a bracket-dense post re-paid that walk per
-/// bracket — quadratic on the UI thread, the class the #607 close-tag miss
-/// memo closed for `[/name]` scans. Offsets only ever move forward within
-/// one render, so a single `(queried, found)` pair answers every later
-/// query whose cached `]` still lies at or after it.
+/// The answer to "where is the next X at or after here", kept for the next
+/// question. Offsets only ever move forward within one render, so one answer
+/// holds for every later question up to the X it found. Asked once per
+/// bracket without it, a bracket-dense post paid for the walk to a far X
+/// each time — quadratic on the UI thread, the class the #607 close-tag miss
+/// memo closed for `[/name]` scans.
 #[derive(Default)]
-struct CloseBracket {
-    /// Offset the scan was asked from, and the `]` it found (absolute in
-    /// `src`; `None` = none exists at or after `at`).
+struct NextAt {
+    /// Offset the scan was asked from, and what it found (absolute in the
+    /// source; `None` = there is none at or after it).
     entry: Option<(usize, Option<usize>)>,
 }
 
-impl CloseBracket {
-    /// First `]` in `rest` (a suffix of `src`), absolute in `src`, memoized.
-    fn find(&mut self, src: &str, rest: &str) -> Option<usize> {
-        let offset = src.len() - rest.len();
-        if let Some((at, found)) = self.entry
-            && offset >= at
-            && found.is_none_or(|pos| pos >= offset)
+impl NextAt {
+    fn find(&mut self, at: usize, scan: impl FnOnce() -> Option<usize>) -> Option<usize> {
+        if let Some((from, found)) = self.entry
+            && at >= from
+            && found.is_none_or(|pos| pos >= at)
         {
             return found;
         }
-        let found = rest.find(']').map(|rel| offset + rel);
-        self.entry = Some((offset, found));
+        let found = scan();
+        self.entry = Some((at, found));
         found
     }
 }
 
-fn parse_tag(src: &str, s: &str, brackets: &mut CloseBracket) -> Option<TagEvent> {
+/// What reading a tag needs to know about the source beyond the tag's own
+/// first characters. All offsets are absolute.
+struct TagScan<'a> {
+    src: &'a str,
+    bracket: NextAt,
+    line_end: NextAt,
+    option: NextAt,
+}
+
+impl<'a> TagScan<'a> {
+    fn new(src: &'a str) -> Self {
+        TagScan {
+            src,
+            bracket: NextAt::default(),
+            line_end: NextAt::default(),
+            option: NextAt::default(),
+        }
+    }
+
+    /// Where `rest`, a suffix of the source, starts.
+    fn at(&self, rest: &str) -> usize {
+        self.src.len() - rest.len()
+    }
+
+    /// First `]` at or after `at`. The memo is what keeps `[url="…` from a
+    /// cut-off paste and `[u p` repeated from walking to it per bracket.
+    fn bracket(&mut self, at: usize) -> Option<usize> {
+        let src = self.src;
+        self.bracket
+            .find(at, || src[at..].find(']').map(|rel| at + rel))
+    }
+
+    /// First line break at or after `at`: no tag spans one.
+    fn line_end(&mut self, at: usize) -> Option<usize> {
+        let src = self.src;
+        self.line_end
+            .find(at, || src[at..].find(['\n', '\r']).map(|rel| at + rel))
+    }
+
+    /// First option at or after `at`: the `=` of a `key=`, which is a run of
+    /// word characters immediately before it.
+    fn option(&mut self, at: usize) -> Option<usize> {
+        let b = self.src.as_bytes();
+        self.option.find(at, || {
+            (at.max(1)..b.len())
+                .find(|&i| b[i] == b'=' && (b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_'))
+        })
+    }
+}
+
+/// The run of tag-name characters `s` starts with, and what follows it.
+fn split_name(s: &str) -> (&str, &str) {
+    let end = s
+        .bytes()
+        .position(|b| !(b.is_ascii_alphanumeric() || b == b'_'))
+        .unwrap_or(s.len());
+    s.split_at(end)
+}
+
+/// Read the tag at the start of `s`, a suffix of the source.
+///
+/// Past the name this looks at nothing but `scan`'s memos until the tag is
+/// known to be one: `s` may be the first of thousands of brackets in front of
+/// the same far `]` (#195).
+fn parse_tag(s: &str, scan: &mut TagScan) -> Option<TagEvent> {
     debug_assert!(s.starts_with('['));
-    let close = tag_close(src, s, brackets)?;
-    let inner = &s[1..close];
-    if inner.is_empty() || inner.contains('\n') || inner.contains('\r') {
+    let at = scan.at(s);
+    let close = tag_close(s, scan)?;
+    if scan.line_end(at).is_some_and(|end| end < at + close) {
         return None;
     }
+    let inner = &s[1..close];
     if let Some(name) = inner.strip_prefix('/') {
-        let name = name.trim();
-        if name.is_empty() || !is_tag_name(name) {
+        let (name, after) = split_name(name.trim_start());
+        if !is_tag_name(name) || !after.trim_start().is_empty() {
             return None;
         }
         return Some(TagEvent::Close {
@@ -1694,60 +1830,42 @@ fn parse_tag(src: &str, s: &str, brackets: &mut CloseBracket) -> Option<TagEvent
             len: close + 1,
         });
     }
-
-    if inner.trim() == "*" {
+    if let Some(after) = inner.trim_start().strip_prefix('*')
+        && after.trim_start().is_empty()
+    {
         return Some(TagEvent::Star(close + 1));
     }
 
-    // Split on first '=' or whitespace. Notice: check if there is a space BEFORE '='
-    // (e.g. [ATTACH type="full"] vs [QUOTE="Alice, post: 123"]).
-    //
-    // A space before the `=` means this is the ATTRIBUTE form —
-    // `[NAME attr="v" ...]`, e.g. XF's auto-unfurl `[url unfurl="true"]` or
-    // `[ATTACH type="full"]` — where `attr`'s value is NOT the tag's own
-    // value. Returning it as `value` made every `[url unfurl="true"]…[/url]`
-    // (XF's stored form for ~1,600 posts) resolve to the literal href
-    // "true" instead of falling back to the link text (issue #539). `[NAME=
-    // value]` (no whitespace before `=`) is the real value form and is
-    // unaffected.
-    let (name, value) = if let Some(eq_pos) = inner.find('=') {
-        let before_eq = &inner[..eq_pos];
-        if let Some(space_pos) = before_eq.find(char::is_whitespace) {
-            let name_part = before_eq[..space_pos].trim();
-            // A space before the `=` makes this the attribute form, which
-            // only opens when a real `key=` option follows (#616):
-            // `[QUOTE = Trouble; 235284]` is literal text.
-            if !has_tag_option(&inner[space_pos..]) {
-                return None;
-            }
-            (name_part, None)
-        } else {
-            let name_part = before_eq.trim();
-            let val = inner[eq_pos + 1..].trim();
-            (name_part, Some(strip_quotes(val).to_string()))
-        }
-    } else if let Some((name_part, val)) = inner.split_once(char::is_whitespace) {
-        // `split_once` locates the match with the Pattern API (char-boundary
-        // aware) rather than a raw byte offset + `+ 1`, so a multi-byte
-        // whitespace character (U+00A0 NBSP, U+3000 IDEOGRAPHIC SPACE, ...)
-        // can't land the slice mid-codepoint and panic (issue #533).
-        //
-        // XF only accepts this attribute form when at least one `key=`
-        // option follows the space (Parser.php: `if ($_options && $endChar
-        // == ']') openTag … else pushText`) — `[i removed it]` with no
-        // option is literal text, not an italic frame that swallows the
-        // rest of the post (#616).
-        if !has_tag_option(val) {
-            return None;
-        }
-        (name_part.trim(), Some(strip_quotes(val.trim()).to_string()))
-    } else {
-        (inner.trim(), None)
-    };
-
+    let (name, after) = split_name(inner);
     if !is_tag_name(name) {
         return None;
     }
+    let value = if let Some(value) = after.strip_prefix('=') {
+        // `[NAME=value]`, no space before the `=`: the real value form.
+        Some(strip_quotes(value).to_string())
+    } else if after.is_empty() {
+        None
+    } else {
+        // A space after the name is the ATTRIBUTE form — `[NAME attr="v" …]`,
+        // e.g. XF's auto-unfurl `[url unfurl="true"]` or `[ATTACH
+        // type="full"]` — where `attr`'s value is NOT the tag's own value.
+        // Returning it as `value` made every `[url unfurl="true"]…[/url]`
+        // (XF's stored form for ~1,600 posts) resolve to the literal href
+        // "true" instead of falling back to the link text (issue #539).
+        //
+        // XF only accepts this form when at least one `key=` option follows
+        // (Parser.php: `if ($_options && $endChar == ']') openTag … else
+        // pushText`) — `[i removed it]` and `[QUOTE = Trouble; 235284]` are
+        // literal text, not a frame that swallows the rest of the post
+        // (#616).
+        let options = at + 1 + name.len();
+        if !after.starts_with(char::is_whitespace)
+            || scan.option(options).is_none_or(|eq| eq >= at + close)
+        {
+            return None;
+        }
+        None
+    };
 
     Some(TagEvent::Open {
         name: name.to_string(),
@@ -1760,19 +1878,6 @@ fn is_tag_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 16
         && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-}
-
-/// Does this attribute-form remainder carry at least one `key=` option?
-/// XF's parser only opens the tag when it does (#616): the option key is a
-/// run of word characters immediately before the `=`.
-fn has_tag_option(words: &str) -> bool {
-    let b = words.as_bytes();
-    for (i, &c) in b.iter().enumerate() {
-        if c == b'=' && i > 0 && (b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_') {
-            return true;
-        }
-    }
-    false
 }
 
 /// Byte offset of the next `[/name]`, matched ASCII-case-insensitively in a
@@ -2188,6 +2293,63 @@ mod tests {
             "2x the input cost more than 8x the time (dense {dense_half:.1} -> {td:.1} ms, \
              spaced {spaced_half:.1} -> {ts:.1} ms): quadratic"
         );
+    }
+
+    /// #195: shapes that made one tag cost as much as everything before it.
+    /// The parse runs on the UI thread, so each has to stay linear.
+    #[test]
+    fn crafted_tag_soup_stays_linear() {
+        fn best_ms(run: fn(&str), src: &str) -> f64 {
+            (0..3)
+                .map(|_| {
+                    let t = std::time::Instant::now();
+                    run(src);
+                    t.elapsed().as_secs_f64() * 1000.0
+                })
+                .fold(f64::INFINITY, f64::min)
+        }
+        type Shape = (&'static str, fn(usize) -> String);
+        let shapes: [Shape; 8] = [
+            ("closers nothing opened", |n| {
+                "[b]".repeat(n) + &"[/i]".repeat(n)
+            }),
+            ("closers far below the top", |n| {
+                "[b]".repeat(n) + &"[i]".repeat(n) + &"[/b]".repeat(n)
+            }),
+            ("items of a list far below", |n| {
+                "[list]".to_string() + &"[b]".repeat(n) + &"[*]".repeat(n)
+            }),
+            ("nested openers", |n| "[x ".repeat(n) + "]"),
+            ("nested openers, a far option", |n| "[x ".repeat(n) + "a=b]"),
+            ("nested openers, no real option", |n| {
+                "[x ".repeat(n) + &"= ".repeat(n) + "]"
+            }),
+            ("brackets before a far equals sign", |n| {
+                "[!=".repeat(n) + &"[".repeat(n) + "]"
+            }),
+            ("ampersands before a far semicolon", |n| {
+                "&".repeat(8 * n) + ";"
+            }),
+        ];
+        type Pass = (&'static str, fn(&str));
+        let passes: [Pass; 2] = [
+            ("render", |src| assert!(!render(src).is_empty())),
+            ("quote", |src| assert!(!strip_quote_blocks(src).is_empty())),
+        ];
+        for (name, shape) in shapes {
+            for (pass, run) in passes {
+                // Linear is 16x and quadratic 256x, which leaves room for a
+                // loaded machine in between.
+                let small = best_ms(run, &shape(1_000));
+                let large = best_ms(run, &shape(16_000));
+                assert!(
+                    large < 96.0 * small.max(0.5),
+                    "{pass}, {name}: 16x the input cost {:.0}x the time \
+                     ({small:.1} ms -> {large:.1} ms)",
+                    large / small.max(0.001)
+                );
+            }
+        }
     }
 
     /// The bracket fast-fail is a speed-up only: the soup itself stays
@@ -3727,20 +3889,15 @@ mod tests {
     fn tag_at_cap_fallback_ends_at_the_real_bracket() {
         let attrs = "x".repeat(4200);
         let src = format!("[QUOTE a=\"{attrs}\"]body");
-        let closes: Vec<usize> = src
-            .bytes()
-            .enumerate()
-            .filter(|(_, b)| *b == b']')
-            .map(|(i, _)| i)
-            .collect();
+        let bracket = src.find(']').expect("a bracket");
         // The `]` sits past the 4096-byte TAG_BODY_SCAN cap, so the
         // attribute scan gives up and the plain find (with the unit fix)
         // decides the end.
-        assert!(closes[0] > 4096);
-        let (end, closing, name) = tag_at(&src, 0, &closes).expect("capped attr tag must resolve");
+        assert!(bracket > 4096);
+        let (end, closing, name) =
+            tag_at(0, &mut TagScan::new(&src)).expect("capped attr tag must resolve");
         assert_eq!(name, "quote");
         assert!(!closing);
-        let bracket = closes[0];
         assert_eq!(end, bracket + 1, "end is the exclusive end of the real `]`");
     }
 }
