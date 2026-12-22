@@ -10836,6 +10836,25 @@ mod tests {
         assert_eq!(api.keyword_searches(), ["edge", "edge", "edge"]);
     }
 
+    /// #205: the results list has the keyboard, so nothing on screen says
+    /// that a paste went into the query.
+    #[test]
+    fn a_paste_on_the_search_results_leaves_the_query_alone() {
+        let mut app = home_app();
+        app.screens.push(Screen::Search(search_with_results(false)));
+        app.handle_paste("pasted".into());
+        assert!(matches!(
+            app.screens.last(),
+            Some(Screen::Search(s)) if s.query == "edge" && s.author.is_empty()
+        ));
+        app.screens.push(Screen::Search(search_with_results(true)));
+        app.handle_paste("pasted".into());
+        assert!(matches!(
+            app.screens.last(),
+            Some(Screen::Search(s)) if s.query == "edgepasted"
+        ));
+    }
+
     /// #667: re-opening the conversation already loading in the view pane
     /// must not fire a second fetch over the first — ConversationLoaded
     /// matches by id only, so the last reply to land would win.

@@ -247,7 +247,7 @@ impl App {
                     }
                     self.set_status(format!("Pasted {} characters", text.chars().count()));
                 }
-                Screen::Search(ss) => {
+                Screen::Search(ss) if ss.input_mode => {
                     let sanitized =
                         crate::editor::normalize_control_chars(&text.replace('\n', " "));
                     if ss.active_field == 1 {
