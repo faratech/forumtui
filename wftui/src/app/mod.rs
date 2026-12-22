@@ -1307,9 +1307,9 @@ impl App {
         Some((spinner, gate.as_millis() as u64 / 125))
     }
 
-    async fn event_loop(
+    async fn event_loop<B: ratatui::backend::Backend>(
         &mut self,
-        terminal: &mut ratatui::Terminal<ratatui::backend::CrosstermBackend<std::io::Stdout>>,
+        terminal: &mut ratatui::Terminal<B>,
         mut reader: std::sync::mpsc::Receiver<crate::event::Input>,
     ) -> u8 {
         // A dead reader used to be swallowed (`Disconnected` -> `None`), so
@@ -1389,8 +1389,11 @@ impl App {
             self.autoload_more();
             // Wait up to 50ms for input; yields periodically to allow background tasks / pollers to refresh status.
             // Then the rest of what is already queued, ending at a reader's
-            // death (`event::read_batch`).
-            let inputs = crate::event::read_batch(&reader, Duration::from_millis(50));
+            // death (`event::read_batch`). With a frame due there is nothing
+            // to wait for: a reply used to be drawn 50 ms after it was
+            // handled (#213).
+            let wait = if dirty { 0 } else { 50 };
+            let inputs = crate::event::read_batch(&reader, Duration::from_millis(wait));
             if !inputs.is_empty() {
                 for input in inputs {
                     match input {
@@ -13198,6 +13201,89 @@ mod tests {
         app.crumb_targets = vec![0, 0];
         app.go_to_crumb(0);
         assert!(matches!(app.screens.last(), Some(Screen::Login(_))));
+    }
+
+    /// A screen that answers every frame with the next message, so the time
+    /// for the lot is the time from message to frame, many times over.
+    struct AnsweringBackend {
+        screen: ratatui::backend::TestBackend,
+        tx: mpsc::UnboundedSender<Msg>,
+        left: u32,
+    }
+
+    impl ratatui::backend::Backend for AnsweringBackend {
+        type Error = std::convert::Infallible;
+
+        fn draw<'a, I>(&mut self, content: I) -> Result<(), Self::Error>
+        where
+            I: Iterator<Item = (u16, u16, &'a ratatui::buffer::Cell)>,
+        {
+            self.screen.draw(content)
+        }
+        fn hide_cursor(&mut self) -> Result<(), Self::Error> {
+            self.screen.hide_cursor()
+        }
+        fn show_cursor(&mut self) -> Result<(), Self::Error> {
+            self.screen.show_cursor()
+        }
+        fn get_cursor_position(&mut self) -> Result<ratatui::layout::Position, Self::Error> {
+            self.screen.get_cursor_position()
+        }
+        fn set_cursor_position<P: Into<ratatui::layout::Position>>(
+            &mut self,
+            position: P,
+        ) -> Result<(), Self::Error> {
+            self.screen.set_cursor_position(position)
+        }
+        fn clear(&mut self) -> Result<(), Self::Error> {
+            self.screen.clear()
+        }
+        fn clear_region(
+            &mut self,
+            clear_type: ratatui::backend::ClearType,
+        ) -> Result<(), Self::Error> {
+            self.screen.clear_region(clear_type)
+        }
+        fn size(&self) -> Result<ratatui::layout::Size, Self::Error> {
+            self.screen.size()
+        }
+        fn window_size(&mut self) -> Result<ratatui::backend::WindowSize, Self::Error> {
+            self.screen.window_size()
+        }
+        /// The last thing `Terminal::draw` does.
+        fn flush(&mut self) -> Result<(), Self::Error> {
+            let text = match self.left {
+                0 => "quit",
+                _ => "tick",
+            };
+            self.left = self.left.saturating_sub(1);
+            self.tx.send(Msg::Notice(text.into())).ok();
+            self.screen.flush()
+        }
+    }
+
+    /// #213: the loop took in a message, marked the screen dirty and then
+    /// waited 50 ms for a key before it drew.
+    #[tokio::test]
+    async fn a_message_is_drawn_without_waiting_for_a_key() {
+        const FRAMES: u32 = 20;
+        let mut app = test_app();
+        app.screens.push(screens::home_state(false));
+        let mut terminal = ratatui::Terminal::new(AnsweringBackend {
+            screen: ratatui::backend::TestBackend::new(80, 24),
+            tx: app.tx.clone(),
+            left: FRAMES,
+        })
+        .expect("terminal");
+        let (_keys, reader) = std::sync::mpsc::channel();
+        let start = std::time::Instant::now();
+        assert_eq!(app.event_loop(&mut terminal, reader).await, 0);
+        let each = start.elapsed() / FRAMES;
+        println!("message to frame: {each:?}");
+        assert!(
+            each < Duration::from_millis(25),
+            "message to frame: {each:?}"
+        );
     }
 
     /// #700: infinite scroll — arriving within a screenful of the last
