@@ -65,7 +65,7 @@ pub struct Match {
 }
 
 /// Case-insensitive subsequence match, scored so that a prefix beats a
-/// word-start beats a mid-word hit.
+/// word-start beats a mid-word hit, and a run beats scattered letters.
 ///
 /// Whitespace in the query is ignored, so `win help` finds
 /// `Windows Help and Support` the same way `winhelp` does. An empty query
@@ -84,32 +84,62 @@ pub fn fuzzy_match(query: &str, text: &str) -> Option<Match> {
             positions: Vec::new(),
         });
     }
-    let mut positions = Vec::with_capacity(q.len());
-    let mut score = 0i32;
-    let mut ti = 0usize;
-    let mut prev: Option<usize> = None;
-    for &qc in &q {
-        let found = (ti..t.len()).find(|&i| lower(t[i]) == qc)?;
-        score += 1;
-        if found == 0 {
-            // Prefix: the strongest signal a member can give.
-            score += 8;
-        } else if !t[found - 1].is_alphanumeric() {
-            // Word start: `hs` should find "Windows Help and Support".
-            score += 6;
+    // The best way to place the letters, not the first (#208): `best[i]` is
+    // the score of the letters so far with the last of them at `i`, and
+    // `from` says where the one before it was.
+    let start = |i: usize| match i {
+        // Prefix: the strongest signal a member can give.
+        0 => 8,
+        // Word start: `hs` should find "Windows Help and Support".
+        _ if !t[i - 1].is_alphanumeric() => 6,
+        _ => 0,
+    };
+    let mut best: Vec<Option<i32>> = (0..t.len())
+        // Earlier beats later when the bonuses tie.
+        .map(|i| (lower(t[i]) == q[0]).then(|| 1 + start(i) - i.min(16) as i32))
+        .collect();
+    let mut from: Vec<Vec<usize>> = Vec::with_capacity(q.len());
+    for &qc in &q[1..] {
+        let mut next = vec![None; t.len()];
+        let mut back = vec![0; t.len()];
+        // The best place for the letter before, up to `i - 1`.
+        let mut before: Option<(i32, usize)> = None;
+        for i in 1..t.len() {
+            if let Some(b) = best[i - 1]
+                && before.is_none_or(|(score, _)| b > score)
+            {
+                before = Some((b, i - 1));
+            }
+            if lower(t[i]) != qc {
+                continue;
+            }
+            // A run beats initials beats a letter in the middle of a word.
+            let jump = before.map(|(b, at)| (b + if start(i) == 0 { -5 } else { 0 }, at));
+            let run = best[i - 1].map(|b| (b + 7, i - 1));
+            if let Some((b, at)) = jump.into_iter().chain(run).max_by_key(|(b, _)| *b) {
+                next[i] = Some(1 + start(i) + b);
+                back[i] = at;
+            }
         }
-        if prev == Some(found.saturating_sub(1)) && found > 0 {
-            score += 4;
-        }
-        positions.push(found);
-        prev = Some(found);
-        ti = found + 1;
+        best = next;
+        from.push(back);
     }
-    // Earlier and shorter beats later and longer when the bonuses tie.
-    let first = positions.first().copied().unwrap_or(0) as i32;
-    score -= first.min(16);
-    score -= (t.len() / 8) as i32;
-    Some(Match { score, positions })
+    let (mut at, score) = best
+        .iter()
+        .enumerate()
+        .filter_map(|(i, b)| b.map(|b| (i, b)))
+        .reduce(|a, b| if b.1 > a.1 { b } else { a })?;
+    let mut positions = vec![at];
+    for back in from.iter().rev() {
+        at = back[at];
+        positions.push(at);
+    }
+    positions.reverse();
+    // Shorter beats longer.
+    Some(Match {
+        score: score - (t.len() / 8) as i32,
+        positions,
+    })
 }
 
 fn lower(c: char) -> char {
@@ -1200,6 +1230,23 @@ mod tests {
         assert!(score("hs", "Windows Help and Support") > score("hs", "Chess"));
         // Consecutive characters beat scattered ones at the same offset.
         assert!(score("new", "New thread") > score("new", "Nice edge widget"));
+    }
+
+    /// #208: only the leftmost letters that fit were scored, so a whole word
+    /// further on counted for nothing.
+    #[test]
+    fn a_whole_word_ranks_above_scattered_letters() {
+        assert!(score("news", "Windows News") > score("news", "New thread in Windows News"));
+        assert!(score("alert", "Security Alerts") > score("alert", "A long early trip"));
+        let m = fuzzy_match("news", "Windows News").expect("match");
+        assert_eq!(
+            m.positions,
+            vec![8, 9, 10, 11],
+            "the word is what lights up"
+        );
+        // Initials still work, wherever the first letters are met first.
+        let m = fuzzy_match("wn", "Windows News").expect("match");
+        assert_eq!(m.positions, vec![0, 8]);
     }
 
     #[test]
