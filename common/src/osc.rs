@@ -83,9 +83,28 @@ pub fn set_title(title: &str) -> String {
     title_in_mux(title, detect_multiplexer())
 }
 
+/// tmux acts on the plain sequence and passes the wrapped one on to the outer
+/// terminal, but only with `allow-passthrough` on, which is not the default:
+/// wrapped alone set no title at all (#216).
 fn title_in_mux(title: &str, mux: Multiplexer) -> String {
     let seq = format!("\x1b]0;{}\x07", strip_controls(title));
-    deliver_dual_for_screen(&seq, mux)
+    match mux {
+        Multiplexer::Tmux => format!("{seq}{}", deliver_in_mux(&seq, mux)),
+        mux => deliver_dual_for_screen(&seq, mux),
+    }
+}
+
+/// Have the terminal remember its title (XTWINOPS 22). Terminals that keep no
+/// title stack ignore it.
+pub fn save_title() -> String {
+    "\x1b[22;0t".to_string()
+}
+
+/// Take our title away at exit and bring back the one `save_title` kept.
+/// tmux keeps what a program leaves behind, so clearing alone would leave the
+/// pane without a name.
+pub fn restore_title() -> String {
+    format!("{}\x1b[23;0t", set_title(""))
 }
 
 /// Largest OSC 52 payload source we will base64 (#648): a megabyte-scale
@@ -502,6 +521,33 @@ mod tests {
             Multiplexer::None
         );
         assert_eq!(multiplexer_for(false, false, None), Multiplexer::None);
+    }
+
+    /// #216: tmux drops a wrapped title unless `allow-passthrough` is on, and
+    /// it is off by default. The plain sequence is the one it acts on.
+    #[test]
+    fn tmux_gets_the_plain_title_sequence_too() {
+        let out = title_in_mux("wftui \u{b7} Inbox", Multiplexer::Tmux);
+        let plain = "\x1b]0;wftui \u{b7} Inbox\x07";
+        assert!(out.starts_with(plain), "{out:?}");
+        assert!(
+            out[plain.len()..].starts_with("\x1bPtmux;"),
+            "and the outer terminal still gets its own: {out:?}"
+        );
+    }
+
+    /// #216: tmux keeps whatever title a program leaves behind, and an empty
+    /// one is a blank pane name. The title from before is put back on exit.
+    #[test]
+    fn the_title_from_before_is_saved_and_put_back() {
+        assert!(save_title().contains("\x1b[22;0t"));
+        let back = restore_title();
+        let cleared = back.find("\x1b]0;\x07").expect("cleared first");
+        let popped = back.find("\x1b[23;0t").expect("then the old one");
+        assert!(
+            cleared < popped,
+            "a terminal without a title stack must not keep ours: {back:?}"
+        );
     }
 
     #[test]

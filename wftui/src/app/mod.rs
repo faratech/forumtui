@@ -947,6 +947,7 @@ impl TerminalGuard {
             std::io::stdout(),
             PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
         );
+        emit_raw(&common::osc::save_title());
         Ok(TerminalGuard)
     }
 }
@@ -999,7 +1000,7 @@ pub(crate) fn restore_terminal() {
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
         restore_terminal();
-        emit_raw(&common::osc::set_title(""));
+        emit_raw(&common::osc::restore_title());
     }
 }
 
