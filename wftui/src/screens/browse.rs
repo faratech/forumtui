@@ -661,6 +661,29 @@ fn chunk_videos(chunks: &[Chunk]) -> Vec<(usize, String, &'static str)> {
     out
 }
 
+/// Put the words an author linked to a video in the text, in front of the
+/// link: the play row takes the link's place and says only which site it is
+/// on (#196). An address, and the parser's own `[video: …]`, say no more
+/// than the row does.
+fn keep_video_labels(chunks: Vec<Chunk>) -> Vec<Chunk> {
+    let mut out = Vec::with_capacity(chunks.len());
+    for chunk in chunks {
+        match chunk {
+            Chunk::Link(label, url, style)
+                if common::bbcode::video_site(&url).is_some()
+                    && !label.trim().is_empty()
+                    && !label.starts_with("[video: ")
+                    && common::bbcode::video_site(&label).is_none() =>
+            {
+                out.push(Chunk::Text(label, style.clone()));
+                out.push(Chunk::Link(String::new(), url, style));
+            }
+            chunk => out.push(chunk),
+        }
+    }
+    out
+}
+
 /// What Enter (or a digit) on a post's picture opens in the viewer (#693).
 /// `None` when the API gave nothing to paint — the caller then falls back to
 /// the browser, which is all that picture ever had.
@@ -2063,7 +2086,8 @@ impl ThreadViewState {
             // `[attachment 3]` in the flow and pile every picture at the
             // bottom, so a post that alternates text and screenshots read as
             // a wall of text followed by unlabelled images.
-            let chunks = common::bbcode::render_at(&post.message, &self.site.origin);
+            let chunks =
+                keep_video_labels(common::bbcode::render_at(&post.message, &self.site.origin));
             let imgs = post_images(post, &chunks, &self.site.origin);
             let post_videos = chunk_videos(&chunks);
             let image_count = imgs.all.len();
@@ -4926,6 +4950,46 @@ mod tests {
             ascii.iter().any(|l| l.contains("> YouTube video")),
             "{ascii:#?}"
         );
+    }
+
+    /// #196: the words an author linked to a video are part of the post.
+    #[test]
+    fn a_linked_video_keeps_its_label() {
+        let theme = Theme::truecolor();
+        let body = |message: &str| {
+            let mut s = thread_view_fixture();
+            s.posts.truncate(1);
+            s.posts[0].attachments.clear();
+            s.posts[0].message = message.into();
+            s.rebuild_lines(&theme, &UNICODE);
+            assert_eq!(s.video_lines.len(), 1, "one play row: {message}");
+            s.lines.iter().map(text).collect::<Vec<_>>()
+        };
+        let lines = body("Watch [URL=https://youtu.be/x]the explanation[/URL] first");
+        let label = lines
+            .iter()
+            .position(|l| l.contains("Watch the explanation"))
+            .unwrap_or_else(|| panic!("the label is in the text: {lines:#?}"));
+        let row = lines
+            .iter()
+            .position(|l| l.contains("YouTube video"))
+            .expect("play row");
+        assert!(label < row, "{lines:#?}");
+
+        // An address is what the play row is for already.
+        for message in [
+            "https://youtu.be/x",
+            "[URL]https://youtu.be/x[/URL]",
+            "[URL=https://www.youtube.com/watch?v=x]youtube.com/watch?v=x[/URL]",
+            "[MEDIA=youtube]x[/MEDIA]",
+        ] {
+            let lines = body(message);
+            let said = lines
+                .iter()
+                .filter(|l| l.to_lowercase().contains("youtu"))
+                .count();
+            assert_eq!(said, 1, "{message}: {lines:#?}");
+        }
     }
 
     /// #200: whether the key bar offers `W` is known from the layout. It used
