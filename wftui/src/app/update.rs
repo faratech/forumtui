@@ -82,6 +82,12 @@ impl App {
                 ));
             }
             UpdateState::Available { html_url, .. } => self.open_url(&html_url),
+            // The automatic check may be the one that is running. Its result
+            // is kept quiet unless somebody asked (#217).
+            UpdateState::Checking if !self.update_asked => {
+                self.update_asked = true;
+                self.set_status("Checking for updates…");
+            }
             UpdateState::Checking => self.set_status("Already checking for updates…"),
             _ => {
                 self.set_status("Checking for updates…");
@@ -96,6 +102,7 @@ impl App {
         }
         self.update_generation += 1;
         let generation = self.update_generation;
+        self.update_asked = forced;
         self.update = UpdateState::Checking;
         let cfg = self.update_cfg.clone();
         let tx = self.tx.clone();
@@ -127,7 +134,11 @@ impl App {
             return;
         }
         self.update_task = None;
+        let forced = std::mem::take(&mut self.update_asked) || forced;
         match result {
+            // Checked a while ago, says the automatic check; that is no
+            // answer to somebody who asks now.
+            Ok(Outcome::Throttled) if forced => self.spawn_update_check(true, Duration::ZERO),
             Ok(Outcome::Skipped(why)) => {
                 self.update = UpdateState::Idle;
                 if forced {

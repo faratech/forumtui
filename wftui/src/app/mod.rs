@@ -857,6 +857,8 @@ pub struct App {
     update_cfg: common::update::UpdateConfig,
     update: update::UpdateState,
     update_generation: u64,
+    /// Somebody is waiting for the running check's answer.
+    update_asked: bool,
     update_task: Option<tokio::task::AbortHandle>,
     /// Ask the AI: the turn being answered, and the handle that stops it.
     /// The generation also goes on `AskAiState::turn_seq`, so a stopped
@@ -1157,6 +1159,7 @@ pub async fn run(
             None => update::UpdateState::Idle,
         },
         update_generation: 0,
+        update_asked: false,
         update_task: None,
         ask_generation: 0,
         ask_task: None,
@@ -10304,6 +10307,7 @@ mod tests {
             ),
             update: update::UpdateState::Idle,
             update_generation: 0,
+            update_asked: false,
             update_task: None,
             ask_generation: 0,
             ask_task: None,
@@ -12107,6 +12111,58 @@ mod tests {
             app.status.is_empty(),
             "the automatic check is quiet when there is nothing to do"
         );
+        app.shutdown().await;
+    }
+
+    /// #217: `g u` while the automatic check runs is a question, and the
+    /// check's own quiet result was no answer to it.
+    #[tokio::test]
+    async fn a_manual_check_during_the_automatic_one_is_answered() {
+        use common::update::Outcome;
+        let answer = |app: &mut App, result: Result<Outcome, String>| {
+            let generation = app.update_generation;
+            app.handle_msg(Msg::UpdateChecked {
+                generation,
+                forced: false,
+                result,
+            });
+        };
+        let current = || {
+            Ok(Outcome::UpToDate {
+                latest: "0.0.1".into(),
+            })
+        };
+        let mut app = test_app();
+        app.schedule_startup_update_check();
+        app.check_for_updates_now();
+        assert!(
+            app.status.starts_with("Checking for updates"),
+            "{}",
+            app.status
+        );
+        assert_eq!(app.update_generation, 1, "the running check goes on");
+        answer(&mut app, current());
+        assert!(app.status.contains("is up to date"), "{}", app.status);
+
+        // It was one question: the next automatic result is quiet again.
+        app.clear_status();
+        app.schedule_startup_update_check();
+        answer(&mut app, current());
+        assert!(app.status.is_empty(), "{}", app.status);
+
+        // A failure is an answer too.
+        app.schedule_startup_update_check();
+        app.check_for_updates_now();
+        answer(&mut app, Err("no route to host".into()));
+        assert!(app.status.contains("no route to host"), "{}", app.status);
+
+        // "Checked a while ago" is not one, so it checks now.
+        app.schedule_startup_update_check();
+        app.check_for_updates_now();
+        let throttled = app.update_generation;
+        answer(&mut app, Ok(Outcome::Throttled));
+        assert_eq!(app.update_generation, throttled + 1, "a check of its own");
+        assert_eq!(app.update, update::UpdateState::Checking);
         app.shutdown().await;
     }
 
