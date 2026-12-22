@@ -2499,11 +2499,11 @@ pub fn thread_view_key(s: &mut ThreadViewState, key: KeyEvent) -> Action {
             Action::None
         }
         KeyCode::PageUp => {
-            s.scroll = s.scroll.saturating_sub(20);
+            s.scroll = s.scroll.saturating_sub(super::page_step(s.view_rows));
             Action::None
         }
         KeyCode::PageDown => {
-            s.scroll = s.scroll.saturating_add(20);
+            s.scroll = s.scroll.saturating_add(super::page_step(s.view_rows));
             Action::None
         }
         KeyCode::Char('[') => {
@@ -2956,7 +2956,8 @@ pub fn render_thread_view(
         s.rebuild_lines(theme, g);
     }
 
-    let max_scroll = s.lines.len().saturating_sub(inner.height as usize);
+    s.view_rows = inner.height as usize;
+    let max_scroll = s.lines.len().saturating_sub(s.view_rows);
     if s.scroll > max_scroll {
         s.scroll = max_scroll;
     }

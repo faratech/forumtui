@@ -15848,6 +15848,71 @@ mod tests {
         }
     }
 
+    /// #199: a page down leaves one line of the last page on screen, however
+    /// tall the terminal is. The step was 20 rows, and 80x24 shows 19.
+    #[tokio::test]
+    async fn a_page_down_overlaps_the_page_before_by_one_line() {
+        let long = |n: usize| {
+            (1..=n)
+                .map(|i| format!("row {i}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        for height in [12u16, 24, 60] {
+            for conversation in [false, true] {
+                let mut app = home_app();
+                app.screens.push(if conversation {
+                    Screen::ConversationView(screens::ConversationViewState {
+                        messages: vec![common::models::ConversationMessage {
+                            message_id: 1,
+                            username: "kemical".into(),
+                            message: long(400),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    })
+                } else {
+                    Screen::ThreadView(screens::ThreadViewState {
+                        thread: thread(42),
+                        posts: vec![Post {
+                            post_id: 1,
+                            message: long(400),
+                            ..Default::default()
+                        }],
+                        page: 1,
+                        last_page: 1,
+                        ..Default::default()
+                    })
+                });
+                let rows = |app: &mut App| -> Vec<usize> {
+                    let mut term =
+                        ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, height))
+                            .expect("terminal");
+                    term.draw(|f| app.draw(f)).expect("draw");
+                    term.backend()
+                        .to_string()
+                        .lines()
+                        .filter_map(|l| {
+                            let tail = l.split("row ").nth(1)?;
+                            tail.split_whitespace().next()?.parse().ok()
+                        })
+                        .collect()
+                };
+                let name = format!("{height} rows, conversation {conversation}");
+                rows(&mut app);
+                for _ in 0..3 {
+                    app.handle_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
+                }
+                let first = rows(&mut app);
+                app.handle_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
+                let second = rows(&mut app);
+                assert_eq!(second.first(), first.last(), "{name}: down");
+                app.handle_key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE));
+                assert_eq!(rows(&mut app), first, "{name}: and back up");
+            }
+        }
+    }
+
     /// Right click (a long press on a phone terminal) is "open this on the
     /// site". The URL resolution is asserted on its own rather than through
     /// `open_url`, which spawns the user's real browser.

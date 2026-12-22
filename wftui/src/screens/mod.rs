@@ -148,6 +148,12 @@ pub(crate) fn list_state(
         .with_selected(Some(sel.min(last)))
 }
 
+/// One PageUp/PageDown step in a pane that shows `rows` rows: all but one,
+/// which stays on screen for context (#199). 1 until it has been drawn once.
+pub(crate) fn page_step(rows: usize) -> usize {
+    rows.saturating_sub(1).max(1)
+}
+
 /// Cached list rows (#23): the list renderers used to format every row on
 /// every frame — `truncate`, chip, width measure, pad — though only a pane's
 /// worth are on screen, and while anything loads those frames come eight a
@@ -431,6 +437,8 @@ pub struct ThreadViewState {
     /// wrap past 65,536 rows on this site (`messageMaxLength` is 0), and a
     /// truncated offset makes the tail of it unreachable (issue #558).
     pub scroll: usize,
+    /// Rows of it the pane showed in the last frame: the page step.
+    pub view_rows: usize,
     pub links: Vec<String>,
     /// `(line, index into `links`)` for each `[n] url` row `rebuild_lines`
     /// wrote, and `(line, image ordinal within its post)` for each image
@@ -696,6 +704,8 @@ pub struct ConversationViewState {
     /// First visual row on screen — `usize` for the same reason as
     /// `ThreadViewState::scroll` (issue #558).
     pub scroll: usize,
+    /// Rows of it the pane showed in the last frame: the page step.
+    pub view_rows: usize,
     pub sel_msg: usize,
     pub msg_line_offsets: Vec<usize>,
     /// What `lines`/`msg_line_offsets` were last built for: the pane width

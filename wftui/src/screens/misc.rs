@@ -1018,8 +1018,6 @@ pub fn compose_key(s: &mut super::ComposeState, key: KeyEvent) -> Action {
     }
 }
 
-/// One PageUp/PageDown step: a pane's worth of visual rows, less one for
-/// context. 1 until the editor has been drawn once.
 /// Where this draft's attachment key is anchored (#709). Conversations take
 /// attachments under a different content type, which this client does not
 /// upload to, so they answer `None` and the key is never offered.
@@ -1035,7 +1033,7 @@ fn attach_context(s: &super::ComposeState) -> Option<super::AttachContext> {
 }
 
 fn compose_page(s: &super::ComposeState) -> isize {
-    (s.body_height.saturating_sub(1)).max(1) as isize
+    super::page_step(s.body_height as usize) as isize
 }
 
 fn compose_move_vertical(s: &mut super::ComposeState, delta: isize) {

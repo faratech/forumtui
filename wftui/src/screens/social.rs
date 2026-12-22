@@ -726,6 +726,7 @@ fn render_inbox_view_panel(
     );
 
     view.rebuild_message_lines(theme, g, body_area.width);
+    view.view_rows = body_area.height as usize;
     let max_scroll = view.lines.len().saturating_sub(body_area.height as usize);
     if view.scroll > max_scroll {
         view.scroll = max_scroll;
@@ -986,11 +987,11 @@ fn conversation_view_key_inner(s: &mut ConversationViewState, key: KeyEvent) -> 
             Action::None
         }
         KeyCode::PageUp => {
-            s.scroll = s.scroll.saturating_sub(20);
+            s.scroll = s.scroll.saturating_sub(super::page_step(s.view_rows));
             Action::None
         }
         KeyCode::PageDown => {
-            s.scroll = s.scroll.saturating_add(20);
+            s.scroll = s.scroll.saturating_add(super::page_step(s.view_rows));
             Action::None
         }
         KeyCode::Char('[') => {
@@ -1151,6 +1152,7 @@ pub fn render_conversation_view(
     // the `n`/`N` offsets pointed at the wrong rows. Rebuilt only when the
     // width or the selected message changes.
     s.rebuild_message_lines(theme, g, view.width);
+    s.view_rows = view.height as usize;
     let max_scroll = s.lines.len().saturating_sub(view.height as usize);
     if s.scroll > max_scroll {
         s.scroll = max_scroll;
