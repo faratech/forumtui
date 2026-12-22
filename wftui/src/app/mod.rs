@@ -2906,20 +2906,22 @@ impl App {
         if let Some(Screen::Inbox(inbox)) = self.screens.last_mut()
             && inbox.dual
         {
-            let already_loading = inbox
+            inbox.focus = screens::InboxPane::View;
+            if let Some(v) = inbox
                 .view
-                .as_ref()
-                .is_some_and(|v| v.conversation.conversation_id == cid && v.loading);
-            if !already_loading {
-                inbox.view = Some(screens::ConversationViewState {
-                    conversation: conv,
-                    page: 1,
-                    loading: true,
-                    ..Default::default()
-                });
-                inbox.focus = screens::InboxPane::View;
-                self.load_conversation(cid, 1, true);
+                .as_mut()
+                .filter(|v| v.conversation.conversation_id == cid && v.loading)
+            {
+                v.opened = true;
+                return;
             }
+            inbox.view = Some(screens::ConversationViewState {
+                conversation: conv,
+                page: 1,
+                loading: true,
+                ..Default::default()
+            });
+            self.load_conversation(cid, 1, true);
             return;
         }
         if let Some(Screen::ConversationView(v)) = self.screens.last()
@@ -10601,6 +10603,58 @@ mod tests {
 
         app.execute_action(Action::OpenThread(thread));
         assert_eq!(app.screens.len(), depth, "no duplicate view while loading");
+    }
+
+    /// #202: the first conversation is loaded ahead of time. Enter on it while
+    /// that load runs opens it all the same.
+    #[tokio::test]
+    async fn enter_opens_a_conversation_that_is_still_being_preloaded() {
+        let api = Arc::new(RecordingApi::default());
+        let mut app = home_app();
+        app.api = api.clone();
+        let conv = Conversation {
+            conversation_id: 7,
+            title: "Hello".into(),
+            is_unread: true,
+            ..Default::default()
+        };
+        app.screens.push(Screen::Inbox(screens::InboxState {
+            dual: true,
+            convos: screens::ConversationsState {
+                conversations: vec![conv.clone()],
+                page: 1,
+                last_page: 1,
+                ..Default::default()
+            },
+            view: Some(screens::ConversationViewState {
+                conversation: conv,
+                page: 1,
+                loading: true,
+                load_id: 40,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(
+            app.screens.last(),
+            Some(Screen::Inbox(ib)) if ib.focus == screens::InboxPane::View
+        ));
+        app.handle_msg(Msg::ConversationLoaded {
+            id: 7,
+            page: 1,
+            load_id: 40,
+            mark_read: false,
+            result: Ok(ConversationReply {
+                conversation: Conversation {
+                    conversation_id: 7,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+        });
+        tokio::task::yield_now().await;
+        assert_eq!(api.marks(), vec![7], "the reader opened it");
     }
 
     /// #201: the links popup of a conversation is an overlay like the thread

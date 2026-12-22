@@ -836,7 +836,7 @@ impl App {
                 id,
                 page,
                 load_id,
-                mark_read: user_opened,
+                mark_read: mut user_opened,
                 result,
             } => {
                 let mut mark_read: Option<u32> = None;
@@ -852,6 +852,7 @@ impl App {
                     }),
                     _ => None,
                 }) {
+                    user_opened |= std::mem::take(&mut view.opened);
                     match result {
                         Ok(reply) => {
                             // See ForumLoaded/ThreadLoaded (issue #537).

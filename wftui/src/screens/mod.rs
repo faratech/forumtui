@@ -696,6 +696,9 @@ pub struct ConversationViewState {
     pub site: Arc<SiteConfig>,
     /// Identity of the current conversation load, independent of its id.
     pub load_id: u64,
+    /// The reader opened it while it was being loaded ahead of time, so it
+    /// counts as read once it is here (#202).
+    pub opened: bool,
     pub conversation: Conversation,
     pub messages: Vec<ConversationMessage>,
     pub page: u32,
