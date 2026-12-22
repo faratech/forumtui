@@ -491,6 +491,7 @@ impl App {
                 result,
             } => {
                 let mut fill_next: Option<(u32, u32, u64)> = None;
+                let mut more_failed: Option<String> = None;
                 // #705: a reply for a load no list is waiting on any more is
                 // nobody's reply. Clicking through forums fast left pages
                 // from the forum just left behind landing in the list that
@@ -508,6 +509,7 @@ impl App {
                             // "Error: ... Press r to retry" forever once a
                             // later load succeeds (issue #537).
                             list.error = None;
+                            list.more_failed = None;
                             if let Some(permission) = reply.forum.thread_creation_permission() {
                                 list.can_create_thread = Some(permission);
                             }
@@ -564,11 +566,17 @@ impl App {
                             // A fill page that fails leaves what is already
                             // on screen alone: the rows the reader is looking
                             // at are still good.
-                            if !append {
+                            if append {
+                                list.more_failed = Some(screens::MoreFailed::now(list.sel));
+                                more_failed = Some(e.message);
+                            } else {
                                 list.error = Some(e.message);
                             }
                         }
                     }
+                }
+                if let Some(why) = more_failed {
+                    self.set_status(format!("More threads could not be loaded: {why}"));
                 }
                 if let Some((node_id, page, seq)) = fill_next {
                     self.load_forum_page(node_id, page, true, seq);

@@ -13256,6 +13256,109 @@ mod tests {
         assert!(!loading(&app), "no page after the last one");
     }
 
+    /// A Home list whose next page (3) is on its way, the reader near the end.
+    fn app_waiting_for_the_next_page() -> App {
+        let mut app = test_app();
+        app.screens.push(screens::home_state(false));
+        let list = home_list(&mut app);
+        list.node_id = 4;
+        list.threads = (0..40).map(thread).collect();
+        list.page = 1;
+        list.pages_loaded = 2;
+        list.per_page = 20;
+        list.last_page = 22;
+        list.total = 431;
+        list.visible = 10;
+        list.sel = 35;
+        app.autoload_more();
+        assert!(home_list(&mut app).loading);
+        app
+    }
+
+    fn home_list(app: &mut App) -> &mut screens::ThreadListState {
+        match app.screens.last_mut() {
+            Some(Screen::Home(h)) => &mut h.list,
+            _ => panic!("home"),
+        }
+    }
+
+    fn fail_the_next_page(app: &mut App) {
+        let seq = home_list(app).load_seq;
+        app.handle_msg(Msg::ForumLoaded {
+            node_id: 4,
+            page: 3,
+            append: true,
+            seq,
+            result: Err(TaskError {
+                message: "http error: connection reset".into(),
+                code: None,
+                max_page: None,
+                kind: TaskErrorKind::Other,
+            }),
+        });
+    }
+
+    /// #210: a next page that failed was asked for again on the next tick,
+    /// for as long as the list was open, and nothing said so.
+    #[tokio::test]
+    async fn a_failed_next_page_is_not_asked_for_again_on_every_tick() {
+        let mut app = app_waiting_for_the_next_page();
+        fail_the_next_page(&mut app);
+        assert!(app.status.contains("connection reset"), "{}", app.status);
+        for _ in 0..3 {
+            app.autoload_more();
+            assert!(!home_list(&mut app).loading, "asked again at once");
+        }
+        let shown = frame_text(&mut app, 120, 24);
+        assert!(shown.contains("next page failed"), "{shown}");
+        assert_eq!(home_list(&mut app).threads.len(), 40, "the rows stay");
+
+        // By itself it asks again after a while.
+        home_list(&mut app)
+            .more_failed
+            .as_mut()
+            .expect("a retry time")
+            .retry_at = std::time::Instant::now();
+        app.autoload_more();
+        assert!(home_list(&mut app).loading, "the retry time has come");
+    }
+
+    /// #210: the reader can ask for it at once: by moving, or with `r`,
+    /// which must not start the whole list over.
+    #[tokio::test]
+    async fn moving_or_r_asks_for_a_failed_next_page_again() {
+        for key in [KeyCode::Down, KeyCode::Char('r')] {
+            let mut app = app_waiting_for_the_next_page();
+            if let Some(Screen::Home(h)) = app.screens.last_mut() {
+                h.focus = screens::Pane::List;
+            }
+            fail_the_next_page(&mut app);
+            app.handle_key(KeyEvent::new(key, KeyModifiers::NONE));
+            app.autoload_more();
+            let list = home_list(&mut app);
+            assert!(list.loading, "{key:?} asks again");
+            assert!(list.more_failed.is_none());
+            let mut asked = Vec::new();
+            while let Ok(Some(msg)) =
+                tokio::time::timeout(Duration::from_millis(500), app.rx.recv()).await
+            {
+                if let Msg::Session { msg, .. } = msg
+                    && let Msg::ForumLoaded { page, append, .. } = *msg
+                {
+                    asked.push((page, append));
+                }
+                if asked.len() == 2 {
+                    break;
+                }
+            }
+            assert_eq!(
+                asked,
+                [(3, true), (3, true)],
+                "{key:?}: the next page, not the first"
+            );
+        }
+    }
+
     /// #705: clicking through forums fast used to leave pages from the
     /// forum just left behind landing in the list that replaced it — the
     /// reply was routed by `node_id` alone, and a fresh load did not reset

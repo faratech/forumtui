@@ -382,8 +382,37 @@ pub struct ThreadListState {
     pub visible: usize,
     pub loading: bool,
     pub error: Option<String>,
+    /// The next page did not come (#210). The tick asks for it whenever the
+    /// reader is near the end, so without this it asked again at once, for
+    /// as long as the list was open.
+    pub more_failed: Option<MoreFailed>,
     /// The built rows, keyed by width + data fingerprint (#23).
     pub row_cache: RowCache<ratatui::text::Line<'static>>,
+}
+
+/// The next page of a list did not come.
+#[derive(Debug, Clone, Copy)]
+pub struct MoreFailed {
+    /// The selection at that moment: moving it asks again.
+    pub sel: usize,
+    /// When to ask again without the reader doing anything.
+    pub retry_at: std::time::Instant,
+}
+
+impl MoreFailed {
+    const RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(30);
+
+    pub fn now(sel: usize) -> Self {
+        MoreFailed {
+            sel,
+            retry_at: std::time::Instant::now() + Self::RETRY_AFTER,
+        }
+    }
+
+    /// Whether the page may be asked for again with the selection on `sel`.
+    pub fn may_retry(&self, sel: usize) -> bool {
+        sel != self.sel || std::time::Instant::now() >= self.retry_at
+    }
 }
 
 impl ThreadListState {
@@ -398,6 +427,7 @@ impl ThreadListState {
         self.pages_loaded = 1;
         self.per_page = 0;
         self.visible = 0;
+        self.more_failed = None;
     }
 }
 

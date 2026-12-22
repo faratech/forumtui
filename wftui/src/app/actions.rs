@@ -660,6 +660,9 @@ impl App {
         if list.loading || list.error.is_some() || list.visible == 0 {
             return;
         }
+        if list.more_failed.is_some_and(|f| !f.may_retry(list.sel)) {
+            return;
+        }
         let rows = list.threads.len();
         let next = list.page.max(1) + list.pages_loaded.max(1);
         if next > list.last_page {
@@ -674,6 +677,7 @@ impl App {
         let node_id = list.node_id;
         let seq = list.load_seq;
         list.loading = true;
+        list.more_failed = None;
         // No budget spent here (#705): this fires because the reader has
         // scrolled to within a screenful of the end, which is intent. The
         // budget bounds the *automatic* fill, which runs without anyone

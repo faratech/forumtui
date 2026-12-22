@@ -772,7 +772,11 @@ pub(crate) fn render_thread_panel(
         s.title.clone()
     };
     let right = page_cap(s.page, s.pages_loaded, s.last_page);
-    let bottom = list_range(s);
+    let mut bottom = list_range(s);
+    if s.more_failed.is_some() {
+        let range = bottom.map(|b| format!("{b} \u{b7} ")).unwrap_or_default();
+        bottom = Some(format!("{range}next page failed, r retries"));
+    }
     let block = chrome::panel(theme, g, &title, focused, Some(&right), bottom.as_deref());
     let inner = block.inner(area);
     f.render_widget(block, area);
@@ -933,7 +937,7 @@ pub fn home_key(s: &mut HomeState, key: KeyEvent) -> Action {
         && s.focus == Pane::Tree
         && key.code == KeyCode::Char('r')
         && key.modifiers.is_empty()
-        && s.list.error.is_some()
+        && (s.list.error.is_some() || s.list.more_failed.is_some())
         && s.tree.error.is_none()
     {
         return thread_list_key(&mut s.list, key);
@@ -1339,6 +1343,11 @@ pub fn thread_list_key(s: &mut ThreadListState, key: KeyEvent) -> Action {
         KeyCode::Char('r') => {
             if s.loading {
                 return Action::Notice("Already loading — one moment.".into());
+            }
+            // Only the next page is missing: without the mark the next tick
+            // asks for it, and the rows already here stay.
+            if s.more_failed.take().is_some() {
+                return Action::None;
             }
             s.loading = true;
             Action::LoadForum(s.node_id, s.page)
