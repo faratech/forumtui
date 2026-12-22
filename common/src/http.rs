@@ -321,7 +321,7 @@ impl ContentPolicy {
         self.is_proxy_host(name) || (lane == ContentLane::OwnMedia && self.is_own_name(name))
     }
 
-    fn is_own_origin(&self, url: &reqwest::Url) -> bool {
+    pub(crate) fn is_own_origin(&self, url: &reqwest::Url) -> bool {
         self.own
             .as_ref()
             .is_some_and(|own| own.origin() == url.origin())

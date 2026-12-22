@@ -4,6 +4,7 @@
 //!
 //! (Single file by necessity: a trait impl cannot be split across modules.)
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -93,6 +94,10 @@ pub struct WfApiClient {
     /// thumbnails can never sit in front of the request the user is waiting
     /// on (issue #543).
     pub image_gate: Arc<Gate>,
+    /// Hosts outside the forum that answered an image fetch with a 429, and
+    /// when each may be asked again (#170). `image_gate` is one lane for
+    /// every image, so only the forum's own 429 holds that.
+    image_cooldowns: Arc<std::sync::Mutex<HashMap<String, tokio::time::Instant>>>,
     /// How long one content fetch (its redirect walk included) may take
     /// from its first send: `REQUEST_TIMEOUT`, shortened only by tests.
     content_timeout: Duration,
@@ -332,6 +337,7 @@ impl WfApiClient {
             search_gate: Arc::new(Gate::new(config::SEARCH_MIN_INTERVAL_MS)),
             write_gate: Arc::new(Gate::new(config::WRITE_COOLDOWN_MS)),
             image_gate: Arc::new(Gate::new(config::IMAGE_MIN_INTERVAL_MS)),
+            image_cooldowns: Arc::default(),
             content_timeout: config::REQUEST_TIMEOUT,
             ai_gate: Arc::new(Gate::new(config::AI_MIN_INTERVAL_MS)),
         })
@@ -448,6 +454,7 @@ impl WfApiClient {
             search_gate: self.search_gate.clone(),
             write_gate: self.write_gate.clone(),
             image_gate: self.image_gate.clone(),
+            image_cooldowns: self.image_cooldowns.clone(),
             content_timeout: self.content_timeout,
             ai_gate: self.ai_gate.clone(),
         }))
@@ -982,10 +989,16 @@ impl WfApiClient {
             self.content_response(url).await?
         };
         if !response.status().is_success() {
+            // Who refused: after redirects, not necessarily who was asked.
+            let refused_by = response.url().clone();
             let err = check_status(response)
                 .await
                 .expect_err("non-success response must be an error");
-            self.note_rate_limit(&err, &[&self.image_gate]);
+            if self.content.is_own_origin(&refused_by) {
+                self.note_rate_limit(&err, &[&self.image_gate]);
+            } else {
+                self.note_host_rate_limit(&err, &refused_by);
+            }
             return Err(err);
         }
         let mut resp = response;
@@ -1026,6 +1039,37 @@ impl WfApiClient {
         Ok(buf)
     }
 
+    /// Remember how long a host outside the forum asked to be left alone.
+    fn note_host_rate_limit(&self, err: &Error, url: &reqwest::Url) {
+        let (Error::RateLimited { retry_after }, Some(host)) = (err, url.host_str()) else {
+            return;
+        };
+        let wait =
+            retry_after.unwrap_or(Duration::from_secs(config::DEFAULT_RATE_LIMIT_RETRY_SECS));
+        let now = tokio::time::Instant::now();
+        let mut cooling = self.image_cooldowns.lock().expect("image cool-downs");
+        // Content names these hosts, so the map must not outlive their use.
+        cooling.retain(|_, until| *until > now);
+        cooling.insert(host.to_string(), now + wait);
+    }
+
+    /// Refuse a fetch from a host that is still cooling down. Refused, not
+    /// parked: a load that waits here keeps one of the few load slots, and
+    /// three of them stopped every other image (#170).
+    fn check_host_cooldown(&self, url: &reqwest::Url) -> Result<()> {
+        let cooling = self.image_cooldowns.lock().expect("image cool-downs");
+        let left = url
+            .host_str()
+            .and_then(|host| cooling.get(host))
+            .map(|until| until.saturating_duration_since(tokio::time::Instant::now()));
+        match left {
+            Some(left) if !left.is_zero() => Err(Error::RateLimited {
+                retry_after: Some(left),
+            }),
+            _ => Ok(()),
+        }
+    }
+
     /// The response for a content URL (not our own API): judged by the
     /// content policy before anything is sent (#130, #146, #147).
     ///
@@ -1053,6 +1097,7 @@ impl WfApiClient {
         let mut gated = false;
         loop {
             self.content.check_url(&current).map_err(refused)?;
+            self.check_host_cooldown(&current)?;
             let lane = self.content.lane(&current);
             if lane == ContentLane::Strict {
                 self.content.preflight(&current).await.map_err(refused)?;
@@ -5297,6 +5342,62 @@ mod tests {
         assert!(matches!(err, Error::RateLimited { .. }), "{err:?}");
         assert!(c.ai_gate.pending_wait() >= Duration::from_secs(58));
         assert!(c.api_gate.pending_wait() < Duration::from_secs(5));
+    }
+
+    /// #170: a host outside the forum that answers 429 is left alone for as
+    /// long as it asked. Every other image, the forum's own above all, still
+    /// loads: they share one lane, and the 429 used to hold all of it.
+    #[tokio::test]
+    async fn an_outside_hosts_429_holds_only_that_host() {
+        let proxy = MockServer::start().await;
+        let _env = EnvGuard::hold(&proxy.uri(), "/tmp/wftui-t-fetch-host429");
+        Mock::given(method("GET"))
+            .and(path("/busy.png"))
+            .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "600"))
+            .expect(1)
+            .mount(&proxy)
+            .await;
+        for ok in ["/data/a.png", "/b.png"] {
+            Mock::given(method("GET"))
+                .and(path(ok))
+                .respond_with(png())
+                .expect(1)
+                .mount(&proxy)
+                .await;
+        }
+        let proxy_url = format!("http://proxy.corp.example:{}", proxy.address().port());
+        let policy = crate::http::ContentPolicy::with_proxy_env("http://forum.example", |name| {
+            matches!(name, "HTTPS_PROXY" | "HTTP_PROXY").then(|| proxy_url.clone())
+        })
+        .with_fixed_dns("proxy.corp.example", &["127.0.0.1"])
+        .with_fixed_dns("busy.example", &["8.8.8.8"])
+        .with_fixed_dns("cdn.example", &["8.8.4.4"]);
+        let c = logged_in_client("tok-1")
+            .await
+            .with_content_policy(policy, Some(&proxy_url));
+
+        let first = c.fetch_bytes("http://busy.example/busy.png", 1024).await;
+        assert!(matches!(first, Err(Error::RateLimited { .. })), "{first:?}");
+        assert!(
+            c.image_gate.pending_wait() < Duration::from_secs(5),
+            "the shared lane is not held: {:?}",
+            c.image_gate.pending_wait()
+        );
+        // Refused here, without a second request (`expect(1)` above).
+        match c.fetch_bytes("http://busy.example/other.png", 1024).await {
+            Err(Error::RateLimited {
+                retry_after: Some(d),
+            }) => assert!(d > Duration::from_secs(590), "{d:?}"),
+            other => panic!("the host is cooling down, got {other:?}"),
+        }
+        for u in [
+            "http://forum.example/data/a.png",
+            "http://cdn.example/b.png",
+        ] {
+            c.fetch_bytes(u, 1024)
+                .await
+                .unwrap_or_else(|e| panic!("{u} still loads: {e:?}"));
+        }
     }
 
     /// #172: only creating a search is the expensive call. Reading its
