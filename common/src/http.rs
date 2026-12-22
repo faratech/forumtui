@@ -20,9 +20,15 @@ use crate::error::Result;
 /// in Cargo.toml — so installing the provider is our job. `install_default`
 /// returns `Err` when a provider is already set, which is exactly the no-op we
 /// want on the second and later calls.
+///
+/// rustls 0.23.48 deprecated the *ring* provider because it will never offer
+/// post-quantum key exchange. It is otherwise unchanged and supported, and the
+/// reason above for not taking aws-lc-rs still holds, so the lint is allowed
+/// here, for this one call.
 fn install_crypto_provider() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
     });
 }
