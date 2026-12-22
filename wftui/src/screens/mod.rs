@@ -1005,7 +1005,8 @@ pub struct AskTurn {
 /// One `AskTurn` as it was laid out.
 #[derive(Debug, Default)]
 pub struct AskSection {
-    /// The line its answer starts on.
+    /// Its first line, and the one its answer starts on.
+    pub start: usize,
     pub answer: usize,
     /// The answer's links in `[n]` order: each answer counts from 1, because
     /// a digit key opens them (#207).

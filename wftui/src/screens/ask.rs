@@ -28,12 +28,17 @@ const PROMPT: &str = "> ";
 /// Rows PgUp/PgDn move.
 const PAGE: usize = 10;
 
-/// Lay the transcript out for `width` cells. Cheap enough to redo per delta
-/// (an answer is a few KB of Markdown), and done only when something changed.
+/// Lay the transcript out for `width` cells, from the last turn that is
+/// already there: only that one can have changed, and new ones follow it. An
+/// answer streams in with up to twenty updates a second, and laying out every
+/// finished one again each time took longer the longer the chat (#209).
+/// Clear `sections` for a new layout.
 pub fn rebuild_lines(s: &mut AskAiState, theme: &Theme, g: &Glyphs) {
     let width = (s.width as usize).max(8);
-    s.lines.clear();
-    s.sections.clear();
+    let keep = s.sections.len().min(s.turns.len()).saturating_sub(1);
+    s.lines
+        .truncate(s.sections.get(keep).map_or(0, |x| x.start));
+    s.sections.truncate(keep);
     s.dirty = false;
 
     if s.turns.is_empty() {
@@ -56,7 +61,8 @@ pub fn rebuild_lines(s: &mut AskAiState, theme: &Theme, g: &Glyphs) {
 
     let you = Style::new().fg(theme.accent).add_modifier(Modifier::BOLD);
     let bot = theme.title();
-    for (i, turn) in s.turns.iter().enumerate() {
+    for (i, turn) in s.turns.iter().enumerate().skip(keep) {
+        let start = s.lines.len();
         let mut links = Vec::new();
         if i > 0 {
             s.lines.push(Line::default());
@@ -126,6 +132,7 @@ pub fn rebuild_lines(s: &mut AskAiState, theme: &Theme, g: &Glyphs) {
             _ => {}
         }
         s.sections.push(AskSection {
+            start,
             answer,
             links,
         });
@@ -164,8 +171,12 @@ pub fn render(
     ])
     .areas(inner);
 
-    if s.width != body.width || s.dirty {
+    if s.width != body.width {
         s.width = body.width;
+        s.sections.clear();
+        s.dirty = true;
+    }
+    if s.dirty {
         rebuild_lines(s, theme, g);
     }
     s.view_height = body.height;
@@ -588,6 +599,76 @@ mod tests {
         assert!(
             matches!(press(&mut s, KeyCode::Char('2')), Action::OpenUrl(u) if u.ends_with("1/b"))
         );
+    }
+
+    /// #209: every streamed update laid the whole chat out again. A finished
+    /// answer cannot change, so changing it here shows whether it was read.
+    #[test]
+    fn a_finished_answer_is_not_laid_out_again() {
+        let mut s = state();
+        s.turns = (1..=3).map(answered).collect();
+        s.turns[2].state = AskTurnState::Streaming;
+        s.dirty = true;
+        draw(&mut s, 80, 200);
+        s.turns[0].answer = "read again".into();
+        s.turns[2].answer.push_str("\n\nand more");
+        s.dirty = true;
+        let rows = draw(&mut s, 80, 200).join("\n");
+        assert!(
+            rows.contains("answer 1:") && !rows.contains("read again"),
+            "{rows}"
+        );
+        assert!(rows.contains("and more"), "{rows}");
+        assert_eq!(rows.matches("question 3").count(), 1, "{rows}");
+
+        // The answer that was streaming when the next question was asked is
+        // laid out as it ended.
+        s.turns[2].answer.push_str(", the end");
+        s.turns[2].state = AskTurnState::Cancelled;
+        s.turns.push(answered(4));
+        s.dirty = true;
+        let rows = draw(&mut s, 80, 200).join("\n");
+        assert!(
+            rows.contains("the end") && rows.contains("(stopped)"),
+            "{rows}"
+        );
+        assert!(rows.contains("answer 4:"), "{rows}");
+
+        // Another width is another layout.
+        let rows = draw(&mut s, 60, 200).join("\n");
+        assert!(
+            rows.contains("read again") && rows.contains("answer 4:"),
+            "{rows}"
+        );
+    }
+
+    /// One streamed update at the end of a long chat (#209).
+    #[test]
+    #[ignore]
+    fn benchmark_a_streamed_update_in_a_long_chat() {
+        let theme = Theme::truecolor();
+        for turns in [1usize, 30] {
+            let mut s = state();
+            s.width = 100;
+            s.turns = (1..=turns)
+                .map(|n| AskTurn {
+                    answer: "Some **bold** text with a [link](https://example.com/) in it.\n\n"
+                        .repeat(30),
+                    ..answered(n)
+                })
+                .collect();
+            s.turns[turns - 1].state = AskTurnState::Streaming;
+            rebuild_lines(&mut s, &theme, &crate::glyph::UNICODE);
+            let start = std::time::Instant::now();
+            for _ in 0..200 {
+                s.turns[turns - 1].answer.push_str("word ");
+                rebuild_lines(&mut s, &theme, &crate::glyph::UNICODE);
+            }
+            println!(
+                "streamed update, {turns} turns: {:?}",
+                start.elapsed() / 200
+            );
+        }
     }
 
     #[test]
