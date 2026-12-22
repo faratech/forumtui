@@ -606,6 +606,7 @@ impl App {
                                 view.thread = reply.thread;
                             }
                             view.posts = reply.posts;
+                            view.videos.clear();
                             view.page = page;
                             view.last_page = reply.pagination.last_page.max(1);
                             view.total = reply.pagination.total;

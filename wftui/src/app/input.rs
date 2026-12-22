@@ -515,11 +515,7 @@ impl App {
                     screen.select_post(post);
                 }
                 let video = match self.screens.last() {
-                    Some(Screen::ThreadView(v)) => {
-                        screens::browse::post_videos(v.posts.get(v.sel_post))
-                            .into_iter()
-                            .nth(n)
-                    }
+                    Some(Screen::ThreadView(v)) => v.selected_videos().get(n).cloned(),
                     _ => None,
                 };
                 if let Some((url, site)) = video {

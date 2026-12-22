@@ -356,6 +356,9 @@ pub struct ThreadViewState {
     /// `(line, index into the post's videos)` for each play row (#710), so a
     /// click on one plays that video rather than the post's first.
     pub video_lines: Vec<(usize, usize)>,
+    /// Each post's videos as `(url, site)`, from the parse that laid it out
+    /// (`selected_videos`). Empty until then and after new posts arrive.
+    pub videos: Vec<Vec<(String, &'static str)>>,
     pub link_popup: bool,
     pub sel_local: usize,
     pub sel_post: usize,

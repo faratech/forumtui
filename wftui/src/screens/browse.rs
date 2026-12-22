@@ -640,21 +640,22 @@ fn attachment_px(att: &common::models::Attachment) -> Option<(u32, u32)> {
 /// this recognises the URLs rather than re-parsing the tag — which also picks
 /// up a plain YouTube link somebody pasted without the tag.
 pub(crate) fn post_videos(post: Option<&Post>) -> Vec<(String, &'static str)> {
-    let Some(post) = post else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    let mut seen: Vec<String> = Vec::new();
-    for chunk in common::bbcode::render(&post.message) {
-        let url = match chunk {
-            Chunk::Link(_, url, _) => url,
-            _ => continue,
-        };
-        if let Some(site) = common::bbcode::video_site(&url)
-            && !seen.contains(&url)
+    post.map(|post| chunk_videos(&common::bbcode::render(&post.message)))
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(_, url, site)| (url, site))
+        .collect()
+}
+
+/// The same for a parsed post, each with the index of the chunk it is at.
+fn chunk_videos(chunks: &[Chunk]) -> Vec<(usize, String, &'static str)> {
+    let mut out: Vec<(usize, String, &'static str)> = Vec::new();
+    for (at, chunk) in chunks.iter().enumerate() {
+        if let Chunk::Link(_, url, _) = chunk
+            && let Some(site) = common::bbcode::video_site(url)
+            && !out.iter().any(|(_, seen, _)| seen == url)
         {
-            seen.push(url.clone());
-            out.push((url, site));
+            out.push((at, url.clone(), site));
         }
     }
     out
@@ -1954,6 +1955,15 @@ impl ThreadViewState {
         }
     }
 
+    /// The selected post's videos, in the order it mentions them. The layout
+    /// has parsed the post already; this is asked for on every frame (#200).
+    pub(crate) fn selected_videos(&self) -> Cow<'_, [(String, &'static str)]> {
+        match self.videos.get(self.sel_post) {
+            Some(videos) => Cow::Borrowed(videos),
+            None => Cow::Owned(post_videos(self.posts.get(self.sel_post))),
+        }
+    }
+
     pub fn rebuild_lines(&mut self, theme: &Theme, g: &Glyphs) {
         let width = if self.width == 0 { 80 } else { self.width } as usize;
         self.width = width as u16;
@@ -1967,6 +1977,7 @@ impl ThreadViewState {
         let mut link_lines: Vec<(usize, usize)> = Vec::new();
         let mut image_lines: Vec<(usize, usize)> = Vec::new();
         let mut video_lines: Vec<(usize, usize)> = Vec::new();
+        let mut videos = Vec::with_capacity(self.posts.len());
 
         lines.push(thread_summary_line(self, theme, g, width));
         lines.push(Line::from(Span::raw("")));
@@ -2054,7 +2065,7 @@ impl ThreadViewState {
             // a wall of text followed by unlabelled images.
             let chunks = common::bbcode::render_at(&post.message, &self.site.origin);
             let imgs = post_images(post, &chunks, &self.site.origin);
-            let videos = post_videos(Some(post));
+            let post_videos = chunk_videos(&chunks);
             let image_count = imgs.all.len();
             let mut ord = 0usize;
             let mut run_start = 0usize;
@@ -2107,27 +2118,18 @@ impl ThreadViewState {
             // #710: videos become their own playable row, the way images
             // became their own block in #693 — a link with a `[n]` marker is
             // something to read, and a video is something to press.
-            let mut video_at: Vec<(usize, usize)> = Vec::new();
-            {
-                let mut seen: Vec<String> = Vec::new();
-                for (i, chunk) in chunks.iter().enumerate() {
-                    let url = match chunk {
-                        Chunk::Link(_, url, _) => url.clone(),
-                        _ => continue,
-                    };
-                    if common::bbcode::video_site(&url).is_some() && !seen.contains(&url) {
-                        video_at.push((i, seen.len()));
-                        seen.push(url);
-                    }
-                }
-            }
             // One ordered list of block positions, so a post that alternates
             // pictures and videos renders them in the order it wrote them.
             let mut blocks: Vec<(usize, Option<usize>)> = imgs
                 .inline_at
                 .iter()
                 .map(|&at| (at, None))
-                .chain(video_at.iter().map(|&(at, n)| (at, Some(n))))
+                .chain(
+                    post_videos
+                        .iter()
+                        .enumerate()
+                        .map(|(n, (at, ..))| (*at, Some(n))),
+                )
                 .collect();
             blocks.sort_by_key(|(at, _)| *at);
 
@@ -2185,7 +2187,7 @@ impl ThreadViewState {
                 // The play row. Styled like the link it is, with the play
                 // glyph leading, and registered so a click plays THIS video
                 // rather than the post's first.
-                let site = videos.get(video_n).map(|(_, s)| *s).unwrap_or("video");
+                let site = post_videos[video_n].2;
                 video_lines.push((lines.len(), video_n));
                 lines.push(gutter(vec![
                     Span::styled(format!("{} ", g.play), link_style(theme)),
@@ -2265,9 +2267,16 @@ impl ThreadViewState {
             }
 
             lines.push(Line::from(Span::raw("")));
+            videos.push(
+                post_videos
+                    .into_iter()
+                    .map(|(_, url, site)| (url, site))
+                    .collect(),
+            );
         }
 
         self.lines = lines;
+        self.videos = videos;
         self.links = links;
         self.post_line_offsets = offsets;
         self.image_slots = slots;
@@ -2543,7 +2552,7 @@ pub fn thread_view_key(s: &mut ThreadViewState, key: KeyEvent) -> Action {
         // #710/#711: open the selected post's first video. `W`, not `V` —
         // `v`/`V` are the vote pair, and shadowing a vote is exactly the key
         // collision the dispatch test exists to catch.
-        KeyCode::Char('W') => match post_videos(s.posts.get(s.sel_post)).first() {
+        KeyCode::Char('W') => match s.selected_videos().first() {
             Some((url, site)) => Action::PlayVideo {
                 url: url.clone(),
                 title: format!("{site} video"),
@@ -2774,7 +2783,7 @@ pub fn thread_view_hints(s: &ThreadViewState) -> Hints {
     }
     // #710: only where there is something to play — a cap for a post with no
     // video is a cap that does nothing.
-    if !post_videos(sel).is_empty() {
+    if !s.selected_videos().is_empty() {
         keys.push(("W", "open video"));
     }
     if can_edit {
@@ -4917,6 +4926,25 @@ mod tests {
             ascii.iter().any(|l| l.contains("> YouTube video")),
             "{ascii:#?}"
         );
+    }
+
+    /// #200: whether the key bar offers `W` is known from the layout. It used
+    /// to run the parser over the whole post, every frame.
+    #[test]
+    fn a_redraw_does_not_parse_the_selected_post() {
+        let mut s = thread_view_fixture();
+        s.sel_post = 0;
+        s.posts[0].message = "[MEDIA=youtube]aaa[/MEDIA]".into();
+        s.rebuild_lines(&Theme::truecolor(), &UNICODE);
+        let offers_w =
+            |s: &ThreadViewState| thread_view_hints(s).keys.iter().any(|(k, _)| *k == "W");
+        assert!(offers_w(&s));
+        // A parse would see this; the layout, which is what is on screen,
+        // does not until it is redone.
+        s.posts[0].message = "no video".into();
+        assert!(offers_w(&s), "the hints parsed the post again");
+        s.rebuild_lines(&Theme::truecolor(), &UNICODE);
+        assert!(!offers_w(&s));
     }
 
     /// Two videos get two rows, mapped to their own indices, in message
