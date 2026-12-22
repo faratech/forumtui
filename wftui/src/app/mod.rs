@@ -2832,6 +2832,8 @@ impl App {
             let entering_alerts = tab == screens::InboxTab::Alerts
                 && (inbox.tab != screens::InboxTab::Alerts || !inbox.alerts_viewed);
             inbox.tab = tab;
+            // The keyboard goes with the list that was asked for (#203).
+            inbox.focus = screens::InboxPane::List;
             if tab != screens::InboxTab::Alerts {
                 inbox.alerts_viewed = false;
                 inbox.alerts_view_pending = false;
@@ -10655,6 +10657,30 @@ mod tests {
         });
         tokio::task::yield_now().await;
         assert_eq!(api.marks(), vec![7], "the reader opened it");
+    }
+
+    /// #203: `a` and `c` switched the list and left the keyboard with the
+    /// conversation beside it.
+    #[tokio::test]
+    async fn the_inbox_keys_move_the_keyboard_to_the_list_they_show() {
+        let mut app = home_app();
+        app.api = Arc::new(RecordingApi::default());
+        app.screens.push(Screen::Inbox(screens::InboxState {
+            dual: true,
+            focus: screens::InboxPane::View,
+            view: Some(screens::ConversationViewState::default()),
+            alerts: screens::AlertsState {
+                alerts: vec![Alert::default(); 3],
+                ..Default::default()
+            },
+            ..Default::default()
+        }));
+        type_keys(&mut app, "aj");
+        let Some(Screen::Inbox(ib)) = app.screens.last() else {
+            panic!("expected the Inbox");
+        };
+        assert_eq!(ib.tab, screens::InboxTab::Alerts);
+        assert_eq!(ib.alerts.sel, 1, "Down moves the alerts");
     }
 
     /// #201: the links popup of a conversation is an overlay like the thread

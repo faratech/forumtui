@@ -480,13 +480,7 @@ impl App {
                     self.handle_key(key);
                 }
             }
-            Hit::Badge(tab) => self.open_inbox(tab),
-            Hit::Tab(tab) => {
-                self.open_inbox(tab);
-                if let Some(Screen::Inbox(inbox)) = self.screens.last_mut() {
-                    inbox.focus = screens::InboxPane::List;
-                }
-            }
+            Hit::Badge(tab) | Hit::Tab(tab) => self.open_inbox(tab),
             Hit::PaletteRow(i) => {
                 let target = self.palette.as_mut().and_then(|p| {
                     p.select(i);
