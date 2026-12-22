@@ -9374,6 +9374,22 @@ mod tests {
         }
     }
 
+    /// #227: the store has room for fewer drafts than the website. The rest
+    /// stay known for the session: a reply that starts empty would replace
+    /// the draft on the website.
+    #[tokio::test]
+    async fn website_drafts_that_do_not_fit_the_store_are_kept_for_the_session() {
+        let (mut app, api) = app_with_website_drafts();
+        *api.drafts_remote.lock().unwrap() = (0..40)
+            .map(|i| site_draft(&format!("thread-{i}"), "from the website"))
+            .collect();
+        app.sync_drafts();
+        settle_session_tasks(&mut app).await;
+        let owner = app.draft_owner.clone().unwrap();
+        assert!(app.draft_store.load(&owner).len() < 40, "the store is full");
+        assert_eq!(app.drafts.len(), 40);
+    }
+
     /// The limit of #180: the site lists at most 200 drafts, so a full list
     /// says nothing about the ones that are not in it.
     #[tokio::test]

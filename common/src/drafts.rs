@@ -564,8 +564,9 @@ impl Store {
             if skip.contains(key) {
                 continue;
             }
-            settled.push((*key, Some(site)));
-            if stored.is_ours(*key, observed) {
+            let ours = stored.is_ours(*key, observed);
+            settled.push((*key, (!ours).then_some(site)));
+            if ours {
                 continue;
             }
             let name = key.as_key();
@@ -614,19 +615,21 @@ impl Store {
                 changed = true;
             }
         }
+        // Taken before the trim: a draft that is too big for the file, or one
+        // too many for it, is still good for this session (#227).
+        let merged = settled
+            .into_iter()
+            .map(|(key, site)| {
+                let kept = stored.drafts.get(&key.as_key()).cloned();
+                let big = || site.filter(|d| d.too_big_to_persist()).cloned();
+                (key, kept.or_else(big))
+            })
+            .collect();
         if changed {
             stored.trim_drafts(&[]);
             self.write_locked(&stored)?;
         }
-        Ok(settled
-            .into_iter()
-            .map(|(key, site)| {
-                let kept = stored.drafts.get(&key.as_key()).cloned();
-                // Too big for the file, but good for this session.
-                let big = || site.filter(|d| d.too_big_to_persist()).cloned();
-                (key, kept.or_else(big))
-            })
-            .collect())
+        Ok(merged)
     }
 
     /// Nonblocking kernel lock; callers run the filesystem attempt off the
@@ -766,6 +769,28 @@ mod tests {
             )
             .unwrap();
         slots[&key].as_ref().is_some_and(|d| d.body == site.body)
+    }
+
+    /// #227: a listed draft the file has no room for is reported from the
+    /// list. One that was discarded here is not: the list is only older.
+    #[test]
+    fn a_draft_discarded_here_does_not_come_back_from_the_list() {
+        let store = Store::with_path(scratch("discarded"));
+        store.activate(&owner()).unwrap();
+        let key = DraftKey::ThreadReply(7);
+        store.apply(&owner(), &[(key, None)]).unwrap();
+        for body in ["short".to_string(), "x".repeat(MAX_DRAFT_BYTES + 1)] {
+            let slots = store
+                .merge_site_list(
+                    &owner(),
+                    &[(key, draft(&body, 9))],
+                    true,
+                    &HashSet::new(),
+                    0,
+                )
+                .unwrap();
+            assert!(slots[&key].is_none(), "{} bytes came back", body.len());
+        }
     }
 
     fn draft(body: &str, saved_at: i64) -> Draft {
