@@ -616,9 +616,15 @@ impl App {
                 }
                 self.screens.last().and_then(Screen::web_url)
             }
-            Hit::Pane(_) | Hit::Image(_) => {
+            // A picture or a video belongs to the post it is in, which need
+            // not be the selected one (#198).
+            Hit::Pane(_) | Hit::Image(_) | Hit::Video(_) => {
+                let post = self.hits.post_at(pos.0, pos.1);
                 if let Some(screen) = self.screens.last_mut() {
                     screen.focus_pane_at(pos.0, pos.1);
+                    if let Some(post) = post {
+                        screen.select_post(post);
+                    }
                 }
                 self.screens.last().and_then(Screen::web_url)
             }

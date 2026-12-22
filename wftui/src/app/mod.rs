@@ -15806,6 +15806,48 @@ mod tests {
         assert_ne!(top_view(&app).load_id, liked, "thread 42 is refreshed");
     }
 
+    /// #198: a right click opens what is under the pointer. On a picture or
+    /// a video that is the post it is in, not the one that was selected.
+    #[test]
+    fn a_right_click_on_a_picture_or_a_video_opens_its_own_post() {
+        let mut app = home_app();
+        let post = |id: u32, message: &str| Post {
+            post_id: id,
+            username: "kemical".into(),
+            message: message.into(),
+            view_url: Some(format!("https://windowsforum.com/posts/{id}/")),
+            ..Default::default()
+        };
+        app.screens
+            .push(Screen::ThreadView(screens::ThreadViewState {
+                thread: thread(42),
+                posts: vec![
+                    post(1, "plain"),
+                    post(2, "[IMG]https://example.com/a.png[/IMG]"),
+                    post(3, "[MEDIA=youtube]aaa[/MEDIA]"),
+                ],
+                page: 1,
+                last_page: 1,
+                ..Default::default()
+            }));
+        type Pick = fn(&Hit) -> bool;
+        let cases: [(&str, Pick, usize); 2] = [
+            ("picture", |h| matches!(h, Hit::Image(_)), 1),
+            ("video", |h| matches!(h, Hit::Video(_)), 2),
+        ];
+        for (name, pick, index) in cases {
+            app.screens.last_mut().expect("screen").select_post(0);
+            frame(&mut app, 80, 24);
+            let at = find_hit(&app, 80, 24, pick).unwrap_or_else(|| panic!("no {name} row"));
+            assert_eq!(
+                app.right_click_url(at),
+                Some(format!("https://windowsforum.com/posts/{}/", index + 1)),
+                "{name}"
+            );
+            assert_eq!(top_view(&app).sel_post, index, "{name}: and selects it");
+        }
+    }
+
     /// Right click (a long press on a phone terminal) is "open this on the
     /// site". The URL resolution is asserted on its own rather than through
     /// `open_url`, which spawns the user's real browser.
