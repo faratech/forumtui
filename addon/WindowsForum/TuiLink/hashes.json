@@ -1,6 +1,6 @@
 {
-    "src/addons/WindowsForum/TuiLink/addon.json": "f3d5bf5734546102c4ffee0359284c126097babce887096015fd7ee9382fae5c",
-    "src/addons/WindowsForum/TuiLink/Api/Controller/AiController.php": "4692e3f74b96aef7440030e128af307a357accc1211040a2d1d844f82d9e111c",
+    "src/addons/WindowsForum/TuiLink/addon.json": "5aaa1b2004b8a61d519de2637a7ffc326d893958c3786014fc67944e4750cd97",
+    "src/addons/WindowsForum/TuiLink/Api/Controller/AiController.php": "c98d566ebc1ace1ff1a3eaf5826223c521cc61dfbbd4611d726fbf3f77ea5336",
     "src/addons/WindowsForum/TuiLink/Api/Controller/DraftController.php": "163ec6d06a3c4802e6c65cbcc5a6e14922c1efd3c1a0abc6977a683ba3223d12",
     "src/addons/WindowsForum/TuiLink/Api/Controller/LinkController.php": "15fec7ebf7d919467fa30cca2a1951911cff8d5f1adde7b9a8ef1d6cc5f7e375",
     "src/addons/WindowsForum/TuiLink/Config.php": "72276323a51ccaa06934df1bedb0c6cf9b2f61ae4bb405e2a5519e9a3cc516b1",

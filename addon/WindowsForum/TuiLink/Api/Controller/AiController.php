@@ -37,7 +37,10 @@ class AiController extends \XF\Api\Controller\AbstractController
 	protected const MAX_HISTORY_ITEM_BYTES = 4000;
 
 	/** chat.php's provider call allows 180 s; leave room for its epilogue. */
-	protected const STREAM_TIMEOUT = 200;
+	public const STREAM_TIMEOUT = 200;
+
+	/** How long one read of the answer waits before the client gets a sign of life. */
+	public const READ_TIMEOUT = 15;
 
 	protected function preDispatchController($action, \XF\Mvc\ParameterBag $params)
 	{
@@ -206,7 +209,7 @@ class AiController extends \XF\Api\Controller\AbstractController
 			'proxy' => '',
 			'connect_timeout' => 5,
 			'timeout' => $stream ? self::STREAM_TIMEOUT : 10,
-			'read_timeout' => $stream ? 60 : 10,
+			'read_timeout' => $stream ? self::READ_TIMEOUT : 10,
 		]);
 
 		try
@@ -269,19 +272,51 @@ class AiController extends \XF\Api\Controller\AbstractController
 		header('X-Accel-Buffering: no');
 		header('X-Content-Type-Options: nosniff');
 
-		while (!$body->eof())
+		$send = function ($bytes)
+		{
+			echo $bytes;
+			flush();
+		};
+		self::relay($body, $send, 'connection_aborted', fn() => hrtime(true) / 1e9);
+	}
+
+	/**
+	 * Copy the answer to the client until it ends, the client leaves, or
+	 * STREAM_TIMEOUT seconds have passed.
+	 *
+	 * A read that times out returns an empty string and is not an end of
+	 * file, so a stalled answer has to be given up on here: PHP's own limit
+	 * does not count time spent waiting. A client that has left is noticed
+	 * only when something is sent to it, hence the comment line, which every
+	 * SSE client skips. It is sent between frames only, never inside one.
+	 *
+	 * @param callable $gone whether the client has left
+	 * @param callable $clock seconds, from any fixed point
+	 */
+	public static function relay(\Psr\Http\Message\StreamInterface $body, callable $send, callable $gone, callable $clock): void
+	{
+		$deadline = $clock() + self::STREAM_TIMEOUT;
+		$sentAt = $clock();
+		$tail = "\n\n";
+		while (!$body->eof() && !$gone() && $clock() < $deadline)
 		{
 			$chunk = $body->read(8192);
-			if ($chunk === '')
+			if ($chunk !== '')
 			{
+				$tail = substr($tail . $chunk, -2);
+			}
+			else if ($tail === "\n\n" && $clock() - $sentAt > self::READ_TIMEOUT - 1)
+			{
+				$chunk = ": keepalive\n\n";
+			}
+			else
+			{
+				// Empty without the wait: do not spin on it.
+				usleep(20000);
 				continue;
 			}
-			echo $chunk;
-			flush();
-			if (connection_aborted())
-			{
-				break;
-			}
+			$send($chunk);
+			$sentAt = $clock();
 		}
 		$body->close();
 	}

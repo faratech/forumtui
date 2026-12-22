@@ -10,6 +10,10 @@
  * shaped like `xf_wf_tuilink_link`. Exits non-zero when any test fails.
  */
 
+namespace Psr\Http\Message {
+	interface StreamInterface {}
+}
+
 namespace XF\Db {
 	class DuplicateKeyException extends \Exception {}
 	abstract class AbstractAdapter {}
@@ -462,6 +466,62 @@ namespace {
 			['role' => 'user', 'content' => 'fine'],
 		]);
 		check(array_column($out, 'content') === ['fine'], 'invalid UTF-8 and foreign roles are dropped');
+	});
+
+	/**
+	 * chat.php's side of an answer: the chunks in order, then nothing more.
+	 * `null` is a read that ran into the read timeout. Without an end the
+	 * last one repeats, and a loop that has no limit of its own is stopped.
+	 */
+	final class FakeAnswer implements \Psr\Http\Message\StreamInterface
+	{
+		public $now = 1000.0;
+		public $closed = false;
+		private $reads = 0;
+		public function __construct(private array $chunks, private bool $ends) {}
+		public function eof() { return $this->ends && !$this->chunks; }
+		public function close() { $this->closed = true; }
+		public function read($length)
+		{
+			if (++$this->reads > 500) { throw new RuntimeException('still reading after ' . ($this->now - 1000) . ' s'); }
+			$chunk = count($this->chunks) > 1 || $this->ends ? array_shift($this->chunks) : $this->chunks[0];
+			if ($chunk === null) { $this->now += AiController::READ_TIMEOUT; }
+			return (string) $chunk;
+		}
+	}
+	/** What the client got, and how long it took. */
+	$relay = function (FakeAnswer $answer, $gone = null) {
+		$sent = [];
+		AiController::relay(
+			$answer,
+			function ($bytes) use (&$sent) { $sent[] = $bytes; },
+			function () use (&$sent, $gone) { return $gone !== null && count($sent) >= $gone; },
+			fn() => $answer->now
+		);
+		check($answer->closed, 'the upstream connection is closed');
+		return [$sent, $answer->now - 1000];
+	};
+
+	run('an answer passes through the AI relay unchanged', function () use ($relay) {
+		[$sent] = $relay(new FakeAnswer(["data: a\n\nda", "ta: b\n\n"], true));
+		check($sent === ["data: a\n\nda", "ta: b\n\n"], json_encode($sent));
+	});
+
+	run('a stalled answer ends at the deadline, with keep-alives meanwhile', function () use ($relay) {
+		[$sent, $took] = $relay(new FakeAnswer(["data: a\n\n", null], false));
+		check($took >= AiController::STREAM_TIMEOUT && $took <= AiController::STREAM_TIMEOUT + AiController::READ_TIMEOUT, "took $took s");
+		check(array_shift($sent) === "data: a\n\n", 'the answer so far');
+		check(count($sent) >= 5 && array_unique($sent) === [": keepalive\n\n"], json_encode($sent));
+	});
+
+	run('a reader who left a stalled answer is noticed', function () use ($relay) {
+		[$sent, $took] = $relay(new FakeAnswer([null], false), 1);
+		check(count($sent) === 1 && $took <= AiController::READ_TIMEOUT, count($sent) . " sent in $took s");
+	});
+
+	run('a keep-alive never lands inside a frame', function () use ($relay) {
+		[$sent] = $relay(new FakeAnswer(['data: {"text":"ha', null, "lf\"}\n", null, "\n", null, "data: b\n\n"], true));
+		check(implode('', $sent) === "data: {\"text\":\"half\"}\n\n: keepalive\n\ndata: b\n\n", json_encode($sent));
 	});
 
 	echo $failures ? "$failures failure(s)\n" : "all passed\n";
