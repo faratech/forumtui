@@ -1007,7 +1007,8 @@ pub fn normalize_control_chars(s: &str) -> String {
     let mut col = 0usize;
     for grapheme in s.graphemes(true) {
         match grapheme {
-            "\n" => {
+            // CRLF is one grapheme (#194).
+            "\n" | "\r\n" => {
                 out.push('\n');
                 col = 0;
             }
@@ -1035,6 +1036,13 @@ pub fn normalize_control_chars(s: &str) -> String {
         }
     }
     out
+}
+
+/// #194: CRLF is one grapheme, and it was dropped as a control character.
+#[test]
+fn a_crlf_is_a_line_break() {
+    assert_eq!(normalize_control_chars("a\r\nb"), "a\nb");
+    assert_eq!(normalize_control_chars("a\r\n\r\nb\n"), "a\n\nb\n");
 }
 
 #[cfg(test)]
