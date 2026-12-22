@@ -31,7 +31,15 @@ impl VerifiedSession {
     /// A newer sibling grant makes the verification stale; never overwrite it.
     pub fn commit(mut self) -> Result<(WfApiClient, User)> {
         let expected = self.client.recovery_source.take().ok_or(Error::NoToken)?;
-        let mut tokens = self.client.tokens.get_mut().clone().ok_or(Error::NoToken)?;
+        // Never contended: `verify_recovery` awaited every call this client
+        // made, and nobody else has it.
+        let mut live = self
+            .client
+            .tokens
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| Error::Handshake("the replacement session is still in use".into()))?;
+        let mut tokens = live.clone().ok_or(Error::NoToken)?;
         tokens.origin = self.client.base.clone();
         tokens.client_id = self.client.client_id.clone();
         if !self.client.store.replace_if_matches(&expected, &tokens)? {
@@ -39,7 +47,8 @@ impl VerifiedSession {
                 "token file changed during verification; retry the session check".into(),
             ));
         }
-        *self.client.tokens.get_mut() = Some(tokens);
+        *self.client.on_disk.lock().expect("on-disk grant") = Some(tokens.clone());
+        *live = Some(tokens);
         *self.client.recovery_tokens.lock().expect("recovery cache") = None;
         Ok((self.client, self.user))
     }
@@ -55,8 +64,14 @@ pub struct WfApiClient {
     image_http: reqwest::Client,
     own_image_http: reqwest::Client,
     content: Arc<crate::http::ContentPolicy>,
-    tokens: Mutex<Option<TokenSet>>,
+    /// Shared with the task that refreshes it (`Refresh`), which holds the
+    /// lock until the new grant is live and saved.
+    tokens: Arc<Mutex<Option<TokenSet>>>,
     store: token::Store,
+    /// The grant this client last read from or wrote to `store`. Not always
+    /// the live one: a save can fail (#168). It is what tells our own older
+    /// grant on disk from one another instance wrote.
+    on_disk: Arc<std::sync::Mutex<Option<TokenSet>>>,
     requests_paused: AtomicBool,
     /// Recovery refreshes stay private until `/me` verifies their identity.
     recovery_source: Option<TokenSet>,
@@ -90,6 +105,127 @@ pub struct WfApiClient {
 struct RecoveryTokens {
     source: TokenSet,
     current: TokenSet,
+}
+
+/// One token refresh, with everything it needs to finish by itself.
+///
+/// XF rotates the refresh token on every refresh and revokes the old one in
+/// the same request, so from the moment the server answers, that answer is
+/// the only copy of the session. It must not belong to a call that can be
+/// cancelled: `valid_token` runs this in its own task and only awaits it
+/// (#167). The token lock travels with it, so every other caller waits for
+/// the outcome, and `settle_refresh` can too.
+struct Refresh {
+    guard: tokio::sync::OwnedMutexGuard<Option<TokenSet>>,
+    existing: TokenSet,
+    http: reqwest::Client,
+    base: String,
+    client_id: String,
+    store: token::Store,
+    on_disk: Arc<std::sync::Mutex<Option<TokenSet>>>,
+    recovery_source: Option<TokenSet>,
+    recovery_tokens: Arc<std::sync::Mutex<Option<RecoveryTokens>>>,
+    api_gate: Arc<Gate>,
+}
+
+impl Refresh {
+    async fn run(mut self) -> Result<String> {
+        let refresh_token = self.existing.refresh_token.clone();
+        let err =
+            match oauth::refresh(&self.http, &self.base, &refresh_token, &self.client_id).await {
+                Ok(mut refreshed) => {
+                    // RFC 6749 permits a refresh response to omit
+                    // `refresh_token` when the grant is not rotated. Keeping the
+                    // deserializer tolerant is useful for XF and compatible OAuth
+                    // servers, but persisting that empty default would turn the
+                    // next access-token expiry into a needless sign-out.
+                    if refreshed.refresh_token.is_empty() {
+                        refreshed.refresh_token = refresh_token;
+                    }
+                    // Scope is also optional on a refresh response; retaining it
+                    // avoids silently losing the permissions associated with the
+                    // still-live grant.
+                    if refreshed.scope.is_empty() {
+                        refreshed.scope = self.existing.scope.clone();
+                    }
+                    return Ok(self.keep(refreshed));
+                }
+                Err(e) => e,
+            };
+        penalize_for(&err, &[&self.api_gate]);
+        if !matches!(&err, Error::OAuth { code, .. } if code == "invalid_grant") {
+            return Err(err);
+        }
+        // Rejected. Check the store for a different token set before ending
+        // the session outright, but never adopt it here (see `valid_token`);
+        // that identity re-check belongs to the app-level recheck. Our own
+        // older grant, left by a failed save, is not a sibling's.
+        let own = self.on_disk.lock().expect("on-disk grant").clone();
+        let sibling = self.store.load().ok().flatten().filter(|t| {
+            t.refresh_token != refresh_token
+                && !t.refresh_token.is_empty()
+                && own.as_ref() != Some(t)
+        });
+        if sibling.is_some() {
+            *self.guard = None;
+            return Err(Error::NoToken);
+        }
+        // Nothing newer to recover from: the session really is over.
+        self.forget_rejected(own.as_ref());
+        Err(err)
+    }
+
+    /// Install a freshly refreshed token set as the live session and hand
+    /// back its access token.
+    ///
+    /// The live session is updated first: XF's refresh grant rotates the
+    /// refresh token (revokes the old one server-side in the same request),
+    /// so once `oauth::refresh` has succeeded the old token set is already
+    /// dead. If persisting the new one to disk then fails (ENOSPC, a
+    /// permission change, a read-only remount), that must cost only
+    /// durability across a restart, not the live session: demoting it to a
+    /// warning avoids stranding the revoked refresh token in the guard/the
+    /// store, which would otherwise force a full browser re-login on the
+    /// very next call (see issue #513). The next refresh saves again, because
+    /// the comparison is with what is on disk, not with `existing` (#168).
+    fn keep(&mut self, mut refreshed: TokenSet) -> String {
+        refreshed.origin = self.base.clone();
+        refreshed.client_id = self.client_id.clone();
+        let access = refreshed.access_token.clone();
+        *self.guard = Some(refreshed.clone());
+        if let Some(source) = &self.recovery_source {
+            let mut cache = self.recovery_tokens.lock().expect("recovery cache");
+            if let Some(cached) = cache.as_mut()
+                && &cached.source == source
+                && cached.current == self.existing
+            {
+                cached.current = refreshed;
+            }
+            return access;
+        }
+        let mut on_disk = self.on_disk.lock().expect("on-disk grant");
+        let expected = on_disk.as_ref().unwrap_or(&self.existing);
+        match self.store.replace_if_matches(expected, &refreshed) {
+            Ok(true) => *on_disk = Some(refreshed),
+            Ok(false) => {
+                tracing::info!("the token file holds another instance's session; left as it is")
+            }
+            Err(e) => tracing::warn!("token refresh persisted in memory but not to disk: {e}"),
+        }
+        access
+    }
+
+    /// Drop a refresh token the server has rejected for good: clear the live
+    /// session, and erase the store only if it still holds that very token
+    /// or our own older one (never a set some other code path has since
+    /// written).
+    fn forget_rejected(&mut self, own: Option<&TokenSet>) {
+        if self.recovery_source.is_none() {
+            let rejected = own.unwrap_or(&self.existing);
+            let _ = self.store.erase_if_refresh_token(&rejected.refresh_token);
+        }
+        *self.guard = None;
+    }
 }
 
 impl WfApiClient {
@@ -184,7 +320,8 @@ impl WfApiClient {
                 crate::http::ContentLane::OwnMedia,
             )?,
             content,
-            tokens: Mutex::new(tokens),
+            on_disk: Arc::new(std::sync::Mutex::new(tokens.clone())),
+            tokens: Arc::new(Mutex::new(tokens)),
             store,
             requests_paused: AtomicBool::new(false),
             recovery_source: None,
@@ -229,6 +366,7 @@ impl WfApiClient {
         tokens.client_id = self.client_id.clone();
         let mut guard = self.tokens.lock().await;
         self.store.save(&tokens)?;
+        *self.on_disk.lock().expect("on-disk grant") = Some(tokens.clone());
         *guard = Some(tokens);
         *self.recovery_tokens.lock().expect("recovery cache") = None;
         self.requests_paused.store(false, Ordering::Release);
@@ -298,8 +436,9 @@ impl WfApiClient {
             image_http: self.image_http.clone(),
             own_image_http: self.own_image_http.clone(),
             content: self.content.clone(),
-            tokens: Mutex::new(Some(current)),
+            tokens: Arc::new(Mutex::new(Some(current))),
             store: self.store.clone(),
+            on_disk: Arc::new(std::sync::Mutex::new(Some(stored.clone()))),
             requests_paused: AtomicBool::new(false),
             recovery_source: Some(stored),
             recovery_tokens: self.recovery_tokens.clone(),
@@ -336,13 +475,27 @@ impl WfApiClient {
         let mut guard = self.tokens.lock().await;
         let tokens = guard.take();
         if let Some(tokens) = tokens
-            && let Err(e) = self.store.erase_if_matches(&tokens)
+            && let Err(e) = self.erase_own_grant(&tokens)
         {
             *guard = Some(tokens);
             return Err(e);
         }
         *self.recovery_tokens.lock().expect("recovery cache") = None;
         Ok(())
+    }
+
+    /// Erase the store if it holds this session's grant: the live one, or
+    /// the older one a failed save left there (#168).
+    fn erase_own_grant(&self, live: &TokenSet) -> Result<bool> {
+        let known = self.on_disk.lock().expect("on-disk grant").clone();
+        self.store.erase_if_matches(known.as_ref().unwrap_or(live))
+    }
+
+    /// Wait for a token refresh in flight to finish and be saved. Called on
+    /// the way out: ending the runtime under it would lose the session
+    /// (#167). The refresh holds the token lock for its whole duration.
+    pub async fn settle_refresh(&self) {
+        drop(self.tokens.lock().await);
     }
 
     /// Snapshot the token set and end the local session in one atomic step:
@@ -361,7 +514,7 @@ impl WfApiClient {
         let mut guard = self.tokens.lock().await;
         let tokens = guard.take();
         if let Some(snapshot) = tokens.as_ref()
-            && let Err(e) = self.store.erase_if_matches(snapshot)
+            && let Err(e) = self.erase_own_grant(snapshot)
         {
             *guard = tokens;
             return Err(e);
@@ -393,12 +546,15 @@ impl WfApiClient {
     /// nothing newer on disk (the store still holds the very token that was
     /// just rejected, or nothing at all) does the session end outright, with
     /// the original error returned and the dead token erased.
+    ///
+    /// The refresh itself runs in a task of its own (`Refresh`), so a caller
+    /// cancelled while it is in flight cannot take the new grant with it.
     pub async fn valid_token(&self) -> Result<String> {
-        let (mut guard, existing) = loop {
+        let (guard, existing) = loop {
             if self.requests_paused() {
                 return Err(Error::Throttled);
             }
-            let mut guard = self.tokens.lock().await;
+            let mut guard = self.tokens.clone().lock_owned().await;
             let existing = guard.as_ref().ok_or(Error::NoToken)?.clone();
             if !existing.access_expired(OffsetDateTime::now_utc()) {
                 return Ok(existing.access_token);
@@ -427,94 +583,21 @@ impl WfApiClient {
             drop(guard);
             Gate::wait_until_ready(&[&self.api_gate]).await;
         };
-        let refresh_token = existing.refresh_token.clone();
-        let err =
-            match oauth::refresh(&self.http, &self.base, &refresh_token, &self.client_id).await {
-                Ok(mut refreshed) => {
-                    // RFC 6749 permits a refresh response to omit
-                    // `refresh_token` when the grant is not rotated. Keeping the
-                    // deserializer tolerant is useful for XF and compatible OAuth
-                    // servers, but persisting that empty default would turn the
-                    // next access-token expiry into a needless sign-out.
-                    if refreshed.refresh_token.is_empty() {
-                        refreshed.refresh_token = refresh_token.clone();
-                    }
-                    // Scope is also optional on a refresh response; retaining it
-                    // avoids silently losing the permissions associated with the
-                    // still-live grant.
-                    if refreshed.scope.is_empty() {
-                        refreshed.scope = existing.scope.clone();
-                    }
-                    return Ok(self.keep_refreshed(&mut guard, &existing, refreshed));
-                }
-                Err(e) => e,
-            };
-        self.note_rate_limit(&err, &[&self.api_gate]);
-        if !matches!(&err, Error::OAuth { code, .. } if code == "invalid_grant") {
-            return Err(err);
-        }
-        // Rejected. Check the store for a different token set before ending
-        // the session outright — but never adopt it here (see doc comment
-        // above); that identity re-check belongs to the app-level recheck.
-        let sibling = self
-            .store
-            .load()
-            .ok()
-            .flatten()
-            .filter(|t| t.refresh_token != refresh_token && !t.refresh_token.is_empty());
-        if sibling.is_some() {
-            *guard = None;
-            return Err(Error::NoToken);
-        }
-        // Nothing newer to recover from: the session really is over.
-        self.forget_rejected(&mut guard, &refresh_token);
-        Err(err)
-    }
-
-    /// Install a freshly refreshed token set as the live session and hand
-    /// back its access token.
-    ///
-    /// The live session is updated first: XF's refresh grant rotates the
-    /// refresh token (revokes the old one server-side in the same request),
-    /// so once `oauth::refresh` has succeeded the old token set is already
-    /// dead. If persisting the new one to disk then fails (ENOSPC, a
-    /// permission change, a read-only remount), that must cost only
-    /// durability across a restart, not the live session — demoting it to a
-    /// warning avoids stranding the revoked refresh token in the guard/the
-    /// store, which would otherwise force a full browser re-login on the
-    /// very next call (see issue #513).
-    fn keep_refreshed(
-        &self,
-        guard: &mut Option<TokenSet>,
-        expected: &TokenSet,
-        mut refreshed: TokenSet,
-    ) -> String {
-        refreshed.origin = self.base.clone();
-        refreshed.client_id = self.client_id.clone();
-        let access = refreshed.access_token.clone();
-        *guard = Some(refreshed.clone());
-        if let Some(source) = &self.recovery_source {
-            let mut cache = self.recovery_tokens.lock().expect("recovery cache");
-            if let Some(cached) = cache.as_mut()
-                && &cached.source == source
-                && &cached.current == expected
-            {
-                cached.current = refreshed;
-            }
-        } else if let Err(e) = self.store.replace_if_matches(expected, &refreshed) {
-            tracing::warn!("token refresh persisted in memory but not to disk: {e}");
-        }
-        access
-    }
-
-    /// Drop a refresh token the server has rejected for good: clear the live
-    /// session, and erase the store only if it still holds that very token
-    /// (never a set some other code path has since written).
-    fn forget_rejected(&self, guard: &mut Option<TokenSet>, rejected: &str) {
-        if self.recovery_source.is_none() {
-            let _ = self.store.erase_if_refresh_token(rejected);
-        }
-        *guard = None;
+        let refresh = Refresh {
+            guard,
+            existing,
+            http: self.http.clone(),
+            base: self.base.clone(),
+            client_id: self.client_id.clone(),
+            store: self.store.clone(),
+            on_disk: self.on_disk.clone(),
+            recovery_source: self.recovery_source.clone(),
+            recovery_tokens: self.recovery_tokens.clone(),
+            api_gate: self.api_gate.clone(),
+        };
+        tokio::spawn(refresh.run())
+            .await
+            .unwrap_or_else(|e| Err(Error::Io(std::io::Error::other(e))))
     }
 
     /// A 429's `Retry-After` (or, absent one, a conservative fallback) must
@@ -524,13 +607,7 @@ impl WfApiClient {
     /// consumed, so a rate limit on a write path extends both the global and
     /// write cool-downs.
     fn note_rate_limit(&self, err: &Error, gates: &[&Gate]) {
-        if let Error::RateLimited { retry_after } = err {
-            let dur =
-                retry_after.unwrap_or(Duration::from_secs(config::DEFAULT_RATE_LIMIT_RETRY_SECS));
-            for gate in gates {
-                gate.penalize(dur);
-            }
-        }
+        penalize_for(err, gates);
     }
 
     /// Refresh before reserving network capacity. A long gate wait may outlive
@@ -1042,6 +1119,16 @@ impl WfApiClient {
             && target.host_str() == api.host_str()
             && target.port_or_known_default() == api.port_or_known_default()
             && target.path().starts_with(api.path())
+    }
+}
+
+/// Extend `gates` by a 429's `Retry-After`, or by the fallback without one.
+fn penalize_for(err: &Error, gates: &[&Gate]) {
+    if let Error::RateLimited { retry_after } = err {
+        let dur = retry_after.unwrap_or(Duration::from_secs(config::DEFAULT_RATE_LIMIT_RETRY_SECS));
+        for gate in gates {
+            gate.penalize(dur);
+        }
     }
 }
 
@@ -5022,6 +5109,163 @@ mod tests {
             "fresh"
         );
         assert!(client.write_gate.pending_wait() >= Duration::from_secs(29));
+    }
+
+    /// A token-endpoint reply carrying `access`/`refresh`.
+    fn rotated(access: &str, refresh: &str) -> ResponseTemplate {
+        ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "access_token": access, "refresh_token": refresh,
+            "expires_in": 7200, "token_type": "bearer", "scope": "test"
+        }))
+    }
+
+    /// A token endpoint that behaves like XenForo's: `refresh-N` is good for
+    /// one refresh, which hands out `tok-N+1`/`refresh-N+1` after `delay`.
+    /// A spent or unknown refresh token is an `invalid_grant`.
+    async fn mount_rotating_token_endpoint(server: &MockServer, delay: Duration) {
+        let live = std::sync::atomic::AtomicU32::new(1);
+        Mock::given(method("POST"))
+            .and(path("/api/oauth2/token"))
+            .respond_with(move |req: &wiremock::Request| {
+                let body = String::from_utf8_lossy(&req.body).into_owned();
+                let n = live.load(Ordering::SeqCst);
+                if body.contains(&format!("refresh_token=refresh-{n}&"))
+                    || body.ends_with(&format!("refresh_token=refresh-{n}"))
+                {
+                    live.store(n + 1, Ordering::SeqCst);
+                    rotated(&format!("tok-{}", n + 1), &format!("refresh-{}", n + 1))
+                        .set_delay(delay)
+                } else {
+                    ResponseTemplate::new(400)
+                        .set_body_json(serde_json::json!({"error": "invalid_grant"}))
+                }
+            })
+            .mount(server)
+            .await;
+    }
+
+    /// A signed-in client whose access token has expired. The caller holds
+    /// `EnvGuard`.
+    async fn expired_client() -> WfApiClient {
+        let c = logged_in_client("tok-1").await;
+        let mut t = c.token_set().await.unwrap();
+        t.expires_at = 1;
+        c.set_tokens(t).await.unwrap();
+        c.api_gate.wait().await;
+        c
+    }
+
+    /// Age the live access token without touching the store.
+    async fn expire_in_memory(c: &WfApiClient) {
+        c.tokens.lock().await.as_mut().unwrap().expires_at = 1;
+    }
+
+    /// #167: XenForo rotates the refresh token on every refresh, so the
+    /// reply to a refresh is the only copy of the session. The refresh used
+    /// to run inside the call that needed it: closing that call's screen (or
+    /// quitting) in the wrong moment dropped the reply, and the next call
+    /// was told `invalid_grant` and signed the user out.
+    #[tokio::test]
+    async fn a_cancelled_call_does_not_lose_the_refresh_it_started() {
+        let server = MockServer::start().await;
+        let _env = EnvGuard::hold(&server.uri(), "/tmp/wftui-t-refresh-abort");
+        mount_rotating_token_endpoint(&server, Duration::from_millis(300)).await;
+        let c = Arc::new(expired_client().await);
+        let caller = tokio::spawn({
+            let c = c.clone();
+            async move { c.valid_token().await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while server.received_requests().await.unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the refresh was sent");
+        caller.abort();
+
+        assert_eq!(c.valid_token().await.expect("still signed in"), "tok-2");
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+        assert_eq!(c.store.load().unwrap().unwrap().refresh_token, "refresh-2");
+    }
+
+    /// #168: a save that failed once must not stop every later one. The
+    /// store then holds an older grant than the previous one in memory.
+    #[tokio::test]
+    async fn a_failed_token_save_does_not_stop_the_next_one() {
+        let server = MockServer::start().await;
+        let _env = EnvGuard::hold(&server.uri(), "/tmp/wftui-t-refresh-savegap");
+        mount_rotating_token_endpoint(&server, Duration::ZERO).await;
+        let c = expired_client().await;
+        // A directory in the lock file's place makes this one save fail.
+        let lock = c.store_path().with_file_name("token.json.lock");
+        std::fs::remove_file(&lock).unwrap();
+        std::fs::create_dir(&lock).unwrap();
+        assert_eq!(c.valid_token().await.unwrap(), "tok-2");
+        std::fs::remove_dir(&lock).unwrap();
+        assert_eq!(
+            c.store.load().unwrap().unwrap().refresh_token,
+            "refresh-1",
+            "the fixture's save really failed"
+        );
+
+        expire_in_memory(&c).await;
+        assert_eq!(c.valid_token().await.unwrap(), "tok-3");
+        assert_eq!(c.store.load().unwrap().unwrap().refresh_token, "refresh-3");
+    }
+
+    /// #168, the sign-out half: after a failed save the store holds a grant
+    /// this client wrote, so sign-out still removes it.
+    #[tokio::test]
+    async fn sign_out_after_a_failed_token_save_clears_the_store() {
+        let server = MockServer::start().await;
+        let _env = EnvGuard::hold(&server.uri(), "/tmp/wftui-t-signout-savegap");
+        mount_rotating_token_endpoint(&server, Duration::ZERO).await;
+        let c = expired_client().await;
+        let lock = c.store_path().with_file_name("token.json.lock");
+        std::fs::remove_file(&lock).unwrap();
+        std::fs::create_dir(&lock).unwrap();
+        assert_eq!(c.valid_token().await.unwrap(), "tok-2");
+        std::fs::remove_dir(&lock).unwrap();
+
+        let taken = c.take_tokens().await.unwrap().unwrap();
+        assert_eq!(
+            taken.refresh_token, "refresh-2",
+            "the live grant is revoked"
+        );
+        assert!(
+            c.store.load().unwrap().is_none(),
+            "no old grant left behind"
+        );
+    }
+
+    /// #168: an unparseable store holds no other instance's session. It is
+    /// set aside and the refreshed grant is written.
+    #[tokio::test]
+    async fn a_refresh_replaces_an_unparseable_store() {
+        let server = MockServer::start().await;
+        let _env = EnvGuard::hold(&server.uri(), "/tmp/wftui-t-refresh-corrupt");
+        mount_rotating_token_endpoint(&server, Duration::ZERO).await;
+        let c = expired_client().await;
+        std::fs::write(c.store_path(), b"{ not json").unwrap();
+        assert_eq!(c.valid_token().await.unwrap(), "tok-2");
+        assert_eq!(c.store.load().unwrap().unwrap().refresh_token, "refresh-2");
+        assert!(c.store_path().with_file_name("token.json.corrupt").exists());
+    }
+
+    /// The other side of #168: a grant another instance wrote is not ours to
+    /// replace.
+    #[tokio::test]
+    async fn a_refresh_leaves_a_siblings_newer_grant_on_disk() {
+        let server = MockServer::start().await;
+        let _env = EnvGuard::hold(&server.uri(), "/tmp/wftui-t-refresh-sibling");
+        mount_rotating_token_endpoint(&server, Duration::ZERO).await;
+        let c = expired_client().await;
+        let mut sibling = c.token_set().await.unwrap();
+        sibling.refresh_token = "sibling".into();
+        c.store.save(&sibling).unwrap();
+        assert_eq!(c.valid_token().await.unwrap(), "tok-2");
+        assert_eq!(c.store.load().unwrap().unwrap().refresh_token, "sibling");
     }
 
     /// #173: a store that cannot be locked is an I/O problem to report, not

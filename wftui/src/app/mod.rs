@@ -14059,6 +14059,61 @@ mod tests {
         assert_eq!(restarted.drafts[&key].body, "latest local words");
     }
 
+    /// #167: quitting while a token refresh is in flight. The runtime ends
+    /// right after `shutdown`, and with it the only copy of the new grant.
+    #[tokio::test]
+    async fn shutdown_waits_for_a_token_refresh_in_flight() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::path("/api/oauth2/token"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({
+                        "access_token": "tok-2", "refresh_token": "refresh-2",
+                        "expires_in": 7200, "token_type": "bearer", "scope": "test"
+                    }))
+                    .set_delay(Duration::from_millis(400)),
+            )
+            .mount(&server)
+            .await;
+        let path = scratch_config_dir().join("token-shutdown-refresh.json");
+        let _ = std::fs::remove_file(&path);
+        let store = common::token::Store::with_path(path.clone());
+        let client = Arc::new(
+            WfApiClient::with_store(store.clone(), server.uri(), "test-client").expect("client"),
+        );
+        client
+            .set_tokens(common::token::TokenSet {
+                origin: String::new(),
+                client_id: String::new(),
+                access_token: "tok-1".into(),
+                refresh_token: "refresh-1".into(),
+                expires_at: 1,
+                scope: "test".into(),
+            })
+            .await
+            .unwrap();
+        let mut app = test_app();
+        app.client = client.clone();
+        app.spawn_session_task(async move {
+            let _ = client.valid_token().await;
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while server.received_requests().await.unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the refresh was sent");
+
+        app.shutdown().await;
+
+        assert_eq!(
+            store.load().unwrap().unwrap().refresh_token,
+            "refresh-2",
+            "the session was lost on the way out"
+        );
+    }
+
     #[tokio::test]
     async fn shutdown_draft_survives_restart_and_a_stale_bootstrap_sync() {
         use common::drafts::DraftKey;

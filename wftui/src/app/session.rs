@@ -140,6 +140,10 @@ impl App {
             })
             .await;
         }
+        // Last, because anything above may have started one: the server
+        // rotates the grant on a refresh, so leaving before the new one is
+        // saved signs the reader out (#167).
+        let _ = tokio::time::timeout(Duration::from_secs(5), self.client.settle_refresh()).await;
     }
 
     /// The Setup screen's submit (generic edition, first run): validate the

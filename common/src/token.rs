@@ -197,12 +197,20 @@ impl Store {
         }
     }
 
-    /// Publish a verified recovery snapshot only if a sibling has not replaced
-    /// its source grant while verification was in flight.
+    /// Publish a verified recovery snapshot, or a refreshed grant, only if a
+    /// sibling has not replaced the grant it came from. An unparseable store
+    /// holds no sibling's grant: it is set aside and written over (#168).
     pub fn replace_if_matches(&self, expected: &TokenSet, replacement: &TokenSet) -> Result<bool> {
         let _lock = lock_store(&self.path)?;
         let current = match std::fs::read(&self.path) {
-            Ok(bytes) => serde_json::from_slice::<TokenSet>(&bytes)?,
+            Ok(bytes) => match serde_json::from_slice::<TokenSet>(&bytes) {
+                Ok(current) => current,
+                Err(_) => {
+                    std::fs::rename(&self.path, sibling_with_suffix(&self.path, "corrupt"))?;
+                    self.write_locked(replacement)?;
+                    return Ok(true);
+                }
+            },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
             Err(e) => return Err(e.into()),
         };
