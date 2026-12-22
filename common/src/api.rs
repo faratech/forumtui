@@ -657,28 +657,17 @@ impl WfApiClient {
             .inspect_err(|e| self.note_rate_limit(e, holds))
     }
 
-    /// One leg of a search is still search traffic. Keeping this separate
-    /// from get prevents the result-page request from bypassing the
-    /// expensive-search budget just because it uses GET instead of POST.
+    /// The result page of a search. Creating the search is the expensive,
+    /// flood-checked call, and it took the `search_gate` slot; this reads a
+    /// stored result, so it is spaced like any other GET (#172). A 429 on it
+    /// still holds both lanes.
     async fn get_search<T: DeserializeOwned>(
         &self,
         path: &str,
         query: &[(&str, String)],
     ) -> Result<T> {
-        let token = self
-            .dispatch_token(&[&self.api_gate, &self.search_gate])
-            .await?;
-        let url = format!("{}{path}", self.api_base());
-        let resp = self
-            .http
-            .get(url)
-            .query(query)
-            .bearer_auth(&token)
-            .send()
-            .await?;
-        decode(resp)
+        self.get_holding(path, query, &[&self.api_gate, &self.search_gate])
             .await
-            .inspect_err(|e| self.note_rate_limit(e, &[&self.api_gate, &self.search_gate]))
     }
 
     /// Flood-checked write (posts/threads/conversations): consumes the write
@@ -5308,6 +5297,67 @@ mod tests {
         assert!(matches!(err, Error::RateLimited { .. }), "{err:?}");
         assert!(c.ai_gate.pending_wait() >= Duration::from_secs(58));
         assert!(c.api_gate.pending_wait() < Duration::from_secs(5));
+    }
+
+    /// #172: only creating a search is the expensive call. Reading its
+    /// stored result waited for the 3 s search lane the first leg had just
+    /// used, so every search took 3 s longer than the server needed.
+    #[tokio::test]
+    async fn reading_a_searchs_result_does_not_wait_for_the_search_lane() {
+        let server = MockServer::start().await;
+        let _env = EnvGuard::hold(&server.uri(), "/tmp/wftui-t-search-fast");
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"search": {"search_id": 77}})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/search/77"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"results": []})),
+            )
+            .mount(&server)
+            .await;
+        for member in [false, true] {
+            let c = logged_in_client("tok-1").await;
+            let start = std::time::Instant::now();
+            if member {
+                c.search_member(5, "all", 1).await.unwrap();
+            } else {
+                c.search("rust", 1).await.unwrap();
+            }
+            let took = start.elapsed();
+            assert!(took < Duration::from_millis(2000), "{took:?}");
+            assert!(
+                c.search_gate.pending_wait() > Duration::from_millis(500),
+                "creating the search still spaces the next one"
+            );
+        }
+    }
+
+    /// A 429 on the result page still holds the search lane: it is search
+    /// traffic to the server either way.
+    #[tokio::test]
+    async fn a_429_on_a_searchs_result_page_holds_both_lanes() {
+        let server = MockServer::start().await;
+        let _env = EnvGuard::hold(&server.uri(), "/tmp/wftui-t-search-429");
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"search": {"search_id": 77}})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "30"))
+            .mount(&server)
+            .await;
+        let c = logged_in_client("tok-1").await;
+        c.search("rust", 1).await.unwrap_err();
+        assert!(c.search_gate.pending_wait() > Duration::from_secs(28));
+        assert!(c.api_gate.pending_wait() > Duration::from_secs(28));
     }
 
     /// #173: a store that cannot be locked is an I/O problem to report, not
