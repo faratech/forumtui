@@ -859,6 +859,10 @@ pub struct SearchState {
     /// searched the site for that literal string (issue #548).
     pub member: Option<(u32, String)>,
     pub results: Vec<SearchHit>,
+    /// The keyword search on its way, and the one `results` came from. Turning
+    /// the page uses the latter: the fields may have been edited since (#204).
+    pub asked: Option<common::models::SearchQuery>,
+    pub shown: Option<common::models::SearchQuery>,
     /// One pre-rendered dim snippet per result, parallel to `results`.
     ///
     /// Derived from the hit's BBCode message, which is a full post: doing it

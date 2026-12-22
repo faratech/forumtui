@@ -552,6 +552,11 @@ impl App {
                 if let Some(screen) = self.screens.last_mut() {
                     screen.focus_pane_at(pos.0, pos.1);
                 }
+                // The click took the keyboard to the results, as Esc does:
+                // Enter in the query field is another search (#204).
+                if let Some(Screen::Search(search)) = self.screens.last_mut() {
+                    search.input_mode = false;
+                }
                 let was = self.screens.last().and_then(Screen::selected_index);
                 if let Some(screen) = self.screens.last_mut() {
                     screen.select_index(i);

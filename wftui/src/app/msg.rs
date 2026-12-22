@@ -1479,6 +1479,7 @@ impl App {
                             // `set_results` also derives the snippets, so the
                             // renderer never re-parses a post (issue #522).
                             search.set_results(reply.results);
+                            search.shown = search.asked.take();
                             search.page = page;
                             search.last_page = reply.pagination.last_page.max(1);
                             search.total = reply.pagination.total;

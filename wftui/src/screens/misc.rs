@@ -2197,68 +2197,8 @@ pub fn search_key(s: &mut super::SearchState, key: KeyEvent) -> Action {
                 }
                 Action::None
             }
-            KeyCode::Char('[') | KeyCode::PageUp => {
-                if s.loading {
-                    return Action::Notice("Already searching — one moment.".into());
-                }
-                if s.page > 1 {
-                    s.loading = true;
-                    if let Some((user_id, content)) = &s.member {
-                        return Action::LoadMemberContent {
-                            user_id: *user_id,
-                            content: content.clone(),
-                            page: s.page - 1,
-                        };
-                    }
-                    let ct = content_type_param(s.content_type).map(str::to_string);
-                    let ord = match s.order {
-                        1 => Some("relevance".into()),
-                        _ => Some("date".into()),
-                    };
-                    let a = s.author.trim().to_string();
-                    let user = if a.is_empty() { None } else { Some(a) };
-                    Action::RunSearchQuery(common::models::SearchQuery {
-                        keywords: s.query.trim().to_string(),
-                        user,
-                        content_type: ct,
-                        order: ord,
-                        page: s.page - 1,
-                    })
-                } else {
-                    Action::None
-                }
-            }
-            KeyCode::Char(']') | KeyCode::PageDown => {
-                if s.loading {
-                    return Action::Notice("Already searching — one moment.".into());
-                }
-                if s.page < s.last_page {
-                    s.loading = true;
-                    if let Some((user_id, content)) = &s.member {
-                        return Action::LoadMemberContent {
-                            user_id: *user_id,
-                            content: content.clone(),
-                            page: s.page + 1,
-                        };
-                    }
-                    let ct = content_type_param(s.content_type).map(str::to_string);
-                    let ord = match s.order {
-                        1 => Some("relevance".into()),
-                        _ => Some("date".into()),
-                    };
-                    let a = s.author.trim().to_string();
-                    let user = if a.is_empty() { None } else { Some(a) };
-                    Action::RunSearchQuery(common::models::SearchQuery {
-                        keywords: s.query.trim().to_string(),
-                        user,
-                        content_type: ct,
-                        order: ord,
-                        page: s.page + 1,
-                    })
-                } else {
-                    Action::None
-                }
-            }
+            KeyCode::Char('[') | KeyCode::PageUp => search_page(s, s.page.saturating_sub(1)),
+            KeyCode::Char(']') | KeyCode::PageDown => search_page(s, s.page + 1),
             KeyCode::Enter | KeyCode::Char('l') => match s.results.get(s.sel) {
                 Some(hit) if hit.content_type == "thread" && hit.content_id > 0 => {
                     Action::OpenThread(common::models::Thread {
@@ -2291,6 +2231,30 @@ pub fn search_key(s: &mut super::SearchState, key: KeyEvent) -> Action {
             _ => Action::None,
         }
     }
+}
+
+/// Turn to `page` of the list on screen, if there is one.
+fn search_page(s: &mut super::SearchState, page: u32) -> Action {
+    if s.loading {
+        return Action::Notice("Already searching — one moment.".into());
+    }
+    if page < 1 || page > s.last_page {
+        return Action::None;
+    }
+    let action = match (&s.member, &s.shown) {
+        (Some((user_id, content)), _) => Action::LoadMemberContent {
+            user_id: *user_id,
+            content: content.clone(),
+            page,
+        },
+        (None, Some(query)) => Action::RunSearchQuery(common::models::SearchQuery {
+            page,
+            ..query.clone()
+        }),
+        (None, None) => return Action::None,
+    };
+    s.loading = true;
+    action
 }
 
 /// Put the keyboard back in the query field — `i`, and Enter on an empty

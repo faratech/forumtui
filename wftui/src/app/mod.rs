@@ -10754,6 +10754,88 @@ mod tests {
         }
     }
 
+    fn search_with_results(input_mode: bool) -> screens::SearchState {
+        let mut search = screens::SearchState {
+            query: "edge".into(),
+            query_cursor: 4,
+            page: 1,
+            last_page: 3,
+            input_mode,
+            ..Default::default()
+        };
+        search.set_results(
+            (1..=3)
+                .map(|content_id| SearchHit {
+                    content_type: "thread".into(),
+                    content_id,
+                    title: format!("Hit {content_id}"),
+                    ..Default::default()
+                })
+                .collect(),
+        );
+        search
+    }
+
+    /// #204: a click on a result went to the query field as Enter.
+    #[tokio::test]
+    async fn a_click_on_a_search_result_opens_it_while_the_query_is_being_typed() {
+        let api = Arc::new(RecordingApi::default());
+        let mut app = home_app();
+        app.api = api.clone();
+        app.screens.push(Screen::Search(search_with_results(true)));
+        frame(&mut app, 120, 24);
+        let (x, y) = find_hit(&app, 120, 24, |h| h == &Hit::Row(0)).expect("a result");
+        click(&mut app, x, y);
+        tokio::task::yield_now().await;
+        assert!(api.keyword_searches().is_empty(), "it searched again");
+        assert!(matches!(
+            app.screens.last(),
+            Some(Screen::ThreadView(v)) if v.thread.thread_id == 1
+        ));
+    }
+
+    /// #204: a page of results belongs to the query that produced them, not
+    /// to what is in the field by now.
+    #[tokio::test]
+    async fn turning_a_search_page_keeps_the_query_of_the_results() {
+        let api = Arc::new(RecordingApi::default());
+        let mut app = home_app();
+        app.api = api.clone();
+        app.screens.push(Screen::Search(search_with_results(true)));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let reply = |page: u32| Msg::SearchDone {
+            generation: 0,
+            page,
+            result: Ok(SearchResultsReply {
+                pagination: common::models::Pagination {
+                    last_page: 3,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+        };
+        let answer = |app: &mut App, page: u32| {
+            let current = app.search_generation;
+            let mut msg = reply(page);
+            if let Msg::SearchDone { generation, .. } = &mut msg {
+                *generation = current;
+            }
+            app.handle_msg(msg);
+        };
+        answer(&mut app, 1);
+        // Edit the query, change one's mind, turn the page.
+        type_keys(&mut app, "i");
+        type_keys(&mut app, " crash");
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        type_keys(&mut app, "]");
+        answer(&mut app, 2);
+        type_keys(&mut app, "[");
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(api.keyword_searches(), ["edge", "edge", "edge"]);
+    }
+
     /// #667: re-opening the conversation already loading in the view pane
     /// must not fire a second fetch over the first — ConversationLoaded
     /// matches by id only, so the last reply to land would win.

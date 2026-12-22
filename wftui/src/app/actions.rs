@@ -979,7 +979,7 @@ impl App {
     /// search term, so it must never be sent as one.
     pub fn load_member_content(&mut self, user_id: u32, content: String, page: u32) {
         self.set_hint("Searching…");
-        let generation = self.begin_search_load();
+        let generation = self.begin_search_load(None);
         let session_generation = self.session_generation;
         let api = self.api.clone();
         let tx = self.tx.clone();
@@ -1001,7 +1001,7 @@ impl App {
     }
 
     pub fn run_search_query(&mut self, query: SearchQuery) {
-        let generation = self.begin_search_load();
+        let generation = self.begin_search_load(Some(query.clone()));
         let session_generation = self.session_generation;
         let api = self.api.clone();
         let tx = self.tx.clone();
@@ -1139,7 +1139,7 @@ impl App {
     /// Search screen (it is pushed before its first fetch), so the screen
     /// arm always matches in practice; if it somehow does not, the minted
     /// number is stamped on no screen and the reply can never be adopted.
-    pub(super) fn begin_search_load(&mut self) -> u64 {
+    pub(super) fn begin_search_load(&mut self, query: Option<SearchQuery>) -> u64 {
         self.search_generation += 1;
         let generation = self.search_generation;
         if let Some(search) = self.screens.iter_mut().rev().find_map(|s| match s {
@@ -1147,6 +1147,7 @@ impl App {
             _ => None,
         }) {
             search.generation = generation;
+            search.asked = query;
         }
         generation
     }
