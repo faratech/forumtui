@@ -13,7 +13,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{List, ListItem, ListState, Paragraph};
+use ratatui::widgets::{List, ListItem, Paragraph};
 
 use super::browse::{RuleWidth, chunk_lines_aligned, truncate, wrap_spans, wrap_spans_aligned};
 use super::{Action, DraftRow, HitMap, MediaItem, Resource};
@@ -230,16 +230,18 @@ fn render_categories(
             Span::styled(count, theme.dim()),
         ])));
     }
-    let mut state = ListState::default().with_selected(Some(s.cat_sel.min(items.len() - 1)));
+    let count = items.len();
+    let rows = std::iter::repeat_n(1, count);
+    let mut state = super::list_state(s.cat_offset, s.cat_sel, rows, inner.height);
     let list = List::new(items);
     let list = if focused {
         list.highlight_style(theme.selected())
     } else {
         list
     };
-    let count = s.categories.len() + 1;
     f.render_stateful_widget(list, inner, &mut state);
-    hits.rows(inner, state.offset(), count, Hit::Row);
+    s.cat_offset = state.offset();
+    hits.rows(inner, s.cat_offset, count, Hit::Row);
 }
 
 /// How deep a category sits, by walking `parent_category_id` up. The list is
@@ -526,18 +528,19 @@ pub fn render_resources(
             ListItem::new(lines)
         })
         .collect();
-    let mut state = ListState::default().with_selected(Some(s.sel.min(s.items.len() - 1)));
     let heights: Vec<u16> = s
         .items
         .iter()
         .map(|r| if r.tag_line.is_empty() { 1 } else { 2 })
         .collect();
+    let mut state = super::list_state(s.offset, s.sel, heights.iter().copied(), inner.height);
     f.render_stateful_widget(
         List::new(items).highlight_style(theme.selected()),
         inner,
         &mut state,
     );
-    hits.list(inner, state.offset(), &heights, Hit::Row);
+    s.offset = state.offset();
+    hits.list(inner, s.offset, &heights, Hit::Row);
 }
 
 // ================= the resource page =================
@@ -1357,18 +1360,19 @@ pub fn render_drafts(
             })
             .collect()
     };
-    let mut state = ListState::default().with_selected(Some(s.sel.min(s.rows.len() - 1)));
     let heights: Vec<u16> = s
         .rows
         .iter()
         .map(|r| if r.preview.is_empty() { 1 } else { 2 })
         .collect();
+    let mut state = super::list_state(s.offset, s.sel, heights.iter().copied(), inner.height);
     f.render_stateful_widget(
         List::new(items).highlight_style(theme.selected()),
         inner,
         &mut state,
     );
-    hits.list(inner, state.offset(), &heights, Hit::Row);
+    s.offset = state.offset();
+    hits.list(inner, s.offset, &heights, Hit::Row);
 }
 
 pub fn drafts_hints(s: &super::DraftsState) -> Hints {

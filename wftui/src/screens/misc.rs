@@ -5,7 +5,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{List, ListItem, ListState, Paragraph, Wrap};
+use ratatui::widgets::{List, ListItem, Paragraph, Wrap};
 
 use std::collections::HashSet;
 
@@ -2814,7 +2814,6 @@ pub fn render_search(
                 ))
             })
             .collect();
-        let mut state = ListState::default().with_selected(Some(s.sel.min(s.results.len() - 1)));
         // A hit is one line, or two once it has a snippet — the same shape
         // `search_hit_lines` just built, so a click lands on the row the eye
         // is on.
@@ -2823,12 +2822,15 @@ pub fn render_search(
             .iter()
             .map(|sn| if sn.is_empty() { 1 } else { 2 })
             .collect();
+        let mut state =
+            super::list_state(s.offset, s.sel, heights.iter().copied(), sections[5].height);
         f.render_stateful_widget(
             List::new(items).highlight_style(theme.selected()),
             sections[5],
             &mut state,
         );
-        hits.list(sections[5], state.offset(), &heights, Hit::Row);
+        s.offset = state.offset();
+        hits.list(sections[5], s.offset, &heights, Hit::Row);
     }
 }
 

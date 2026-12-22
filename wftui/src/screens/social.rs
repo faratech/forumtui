@@ -9,7 +9,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{List, ListItem, ListState, Paragraph};
+use ratatui::widgets::{List, ListItem, Paragraph};
 
 use super::{
     Action, AlertsState, ConversationViewState, ConversationsState, InboxPane, InboxState,
@@ -516,7 +516,9 @@ fn render_conversations_rows(
             .map(|(title, meta)| ListItem::new(vec![title.clone(), meta.clone()]))
             .collect()
     };
-    let mut state = ListState::default().with_selected(Some(s.sel.min(s.conversations.len() - 1)));
+    // Two rows per conversation: title + meta.
+    let rows = std::iter::repeat_n(2, s.conversations.len());
+    let mut state = super::list_state(s.offset, s.sel, rows, area.height);
     let list = List::new(items);
     let list = if focused {
         list.highlight_style(theme.selected())
@@ -524,13 +526,8 @@ fn render_conversations_rows(
         list
     };
     f.render_stateful_widget(list, area, &mut state);
-    // Two rows per conversation (title + meta), so both lines are the row.
-    hits.list(
-        area,
-        state.offset(),
-        &vec![2u16; s.conversations.len()],
-        Hit::Row,
-    );
+    s.offset = state.offset();
+    hits.list(area, s.offset, &vec![2u16; s.conversations.len()], Hit::Row);
 }
 
 /// Alert rows: the kind glyph, username bold when unread, dim age.
@@ -622,7 +619,8 @@ fn render_alerts_rows(
         );
         rows.iter().map(|l| ListItem::new(l.clone())).collect()
     };
-    let mut state = ListState::default().with_selected(Some(s.sel.min(s.alerts.len() - 1)));
+    let rows = std::iter::repeat_n(1, s.alerts.len());
+    let mut state = super::list_state(s.offset, s.sel, rows, area.height);
     let list = List::new(items);
     let list = if focused {
         list.highlight_style(theme.selected())
@@ -630,7 +628,8 @@ fn render_alerts_rows(
         list
     };
     f.render_stateful_widget(list, area, &mut state);
-    hits.rows(area, state.offset(), s.alerts.len(), Hit::Row);
+    s.offset = state.offset();
+    hits.rows(area, s.offset, s.alerts.len(), Hit::Row);
 }
 
 /// The inline view pane: title = the conversation, right segment `r reply`

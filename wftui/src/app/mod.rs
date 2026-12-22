@@ -15397,6 +15397,209 @@ mod tests {
         assert_eq!(v.thread.thread_id, 4);
     }
 
+    /// Every scrolling list in the client, sixty rows long.
+    fn long_lists(app: &mut App) -> Vec<(&'static str, Screen)> {
+        const N: u32 = 60;
+        for id in 1..=N {
+            app.drafts.insert(
+                common::drafts::DraftKey::ThreadReply(id),
+                common::drafts::Draft {
+                    body: format!("draft {id}"),
+                    label: format!("Draft {id}"),
+                    saved_at: i64::from(id),
+                    ..Default::default()
+                },
+            );
+        }
+        let threads = || screens::ThreadListState {
+            node_id: 4,
+            title: "News".into(),
+            threads: (1..=N).map(thread).collect(),
+            page: 1,
+            last_page: 1,
+            ..Default::default()
+        };
+        let inbox = |tab| {
+            Screen::Inbox(screens::InboxState {
+                tab,
+                convos: screens::ConversationsState {
+                    conversations: (1..=N)
+                        .map(|id| common::models::Conversation {
+                            conversation_id: id,
+                            title: format!("DM {id}"),
+                            ..Default::default()
+                        })
+                        .collect(),
+                    ..Default::default()
+                },
+                alerts: screens::AlertsState {
+                    alerts: (1..=N)
+                        .map(|id| common::models::Alert {
+                            alert_id: id,
+                            username: format!("user {id}"),
+                            ..Default::default()
+                        })
+                        .collect(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+        };
+        let mut search = screens::SearchState {
+            query: "x".into(),
+            ..Default::default()
+        };
+        search.set_results(
+            (1..=N)
+                .map(|id| common::models::SearchHit {
+                    content_id: id.into(),
+                    title: format!("Hit {id}"),
+                    message: format!("text {id}"),
+                    ..Default::default()
+                })
+                .collect(),
+        );
+        vec![
+            ("threads", Screen::ThreadList(threads())),
+            (
+                "home",
+                Screen::Home(screens::HomeState {
+                    list: threads(),
+                    focus: screens::Pane::List,
+                    ..Default::default()
+                }),
+            ),
+            ("conversations", inbox(screens::InboxTab::Conversations)),
+            ("alerts", inbox(screens::InboxTab::Alerts)),
+            ("search", Screen::Search(search)),
+            (
+                "gallery categories",
+                Screen::MediaGallery(screens::MediaListState {
+                    categories: (1..=N)
+                        .map(|id| common::models::MediaCategory {
+                            category_id: id,
+                            title: format!("Category {id}"),
+                            ..Default::default()
+                        })
+                        .collect(),
+                    focus: screens::MediaPane::Categories,
+                    ..Default::default()
+                }),
+            ),
+            (
+                "resources",
+                Screen::Resources(screens::ResourceListState {
+                    items: (1..=N)
+                        .map(|id| common::models::Resource {
+                            resource_id: id,
+                            title: format!("Tool {id}"),
+                            tag_line: if id % 3 == 0 {
+                                "tag".into()
+                            } else {
+                                String::new()
+                            },
+                            ..Default::default()
+                        })
+                        .collect(),
+                    ..Default::default()
+                }),
+            ),
+            ("drafts", Screen::Drafts(Default::default())),
+        ]
+    }
+
+    /// The rows of the focused list, top to bottom, as `(x, y, index)`.
+    fn list_rows(app: &App, w: u16, h: u16) -> Vec<(u16, u16, usize)> {
+        let screen = app.screens.last().expect("a screen");
+        (0..h)
+            .filter_map(|y| {
+                (0..w).find_map(|x| match app.hits.at(x, y) {
+                    Some(Hit::Row(i)) => {
+                        // Home's tree and the gallery's items are rows too.
+                        let mine = match screen {
+                            Screen::Home(home) => home
+                                .list_rect
+                                .contains(ratatui::layout::Position::new(x, y)),
+                            Screen::MediaGallery(m) => {
+                                m.cat_rect.contains(ratatui::layout::Position::new(x, y))
+                            }
+                            _ => true,
+                        };
+                        mine.then_some((x, y, *i))
+                    }
+                    _ => None,
+                })
+            })
+            .collect()
+    }
+
+    /// #189: a click selects a row; it must not move the list under the
+    /// pointer, or the second press of a double click lands on another item.
+    #[tokio::test]
+    async fn a_click_in_a_scrolled_list_leaves_the_list_where_it_is() {
+        let mut app = home_app();
+        for (name, screen) in long_lists(&mut app) {
+            app.screens.truncate(1);
+            app.screens.push(screen);
+            frame(&mut app, 120, 24);
+            app.screens.last_mut().expect("screen").select_index(40);
+            frame(&mut app, 120, 24);
+            let before = list_rows(&app, 120, 24);
+            let &(x, y, top) = before.first().unwrap_or_else(|| panic!("{name}: no rows"));
+            assert!(top > 0, "{name}: the list is scrolled");
+
+            click_later(&mut app, x, y);
+            frame(&mut app, 120, 24);
+            assert_eq!(list_rows(&app, 120, 24), before, "{name}: the list moved");
+            assert_eq!(
+                app.screens.last().and_then(Screen::selected_index),
+                Some(top),
+                "{name}"
+            );
+        }
+    }
+
+    /// The offset is remembered, so a taller pane or a shorter list must not
+    /// leave blank rows under the last item while there are items above.
+    #[tokio::test]
+    async fn a_scrolled_list_still_fills_a_pane_that_grows() {
+        let mut app = home_app();
+        for (name, screen) in long_lists(&mut app) {
+            app.screens.truncate(1);
+            app.screens.push(screen);
+            // What an unscrolled list shows is a full pane.
+            frame(&mut app, 120, 40);
+            let full: usize = list_rows(&app, 120, 40).len();
+            frame(&mut app, 120, 24);
+            app.screens.last_mut().expect("screen").select_index(59);
+            frame(&mut app, 120, 24);
+            frame(&mut app, 120, 40);
+            let kept = list_rows(&app, 120, 40);
+            // Rows of two lines may leave one free, never two.
+            assert!(kept.len() + 1 >= full, "{name}: {} of {full}", kept.len());
+            assert!(kept.iter().any(|(_, _, i)| *i == 59), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_double_click_in_a_scrolled_list_opens_the_row_under_the_pointer() {
+        let mut app = home_app();
+        let (_, screen) = long_lists(&mut app).remove(0);
+        app.screens.push(screen);
+        frame(&mut app, 120, 24);
+        app.screens.last_mut().expect("screen").select_index(40);
+        frame(&mut app, 120, 24);
+        let (x, y, i) = list_rows(&app, 120, 24)[0];
+
+        click_later(&mut app, x, y);
+        frame(&mut app, 120, 24);
+        click(&mut app, x, y);
+        let Some(Screen::ThreadView(v)) = app.screens.last() else {
+            panic!("expected the thread view");
+        };
+        assert_eq!(v.thread.thread_id, i as u32 + 1);
+    }
+
     /// Right click (a long press on a phone terminal) is "open this on the
     /// site". The URL resolution is asserted on its own rather than through
     /// `open_url`, which spawns the user's real browser.

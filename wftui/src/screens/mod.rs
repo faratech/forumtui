@@ -64,6 +64,36 @@ pub(crate) fn paint_selection_gutter(
     }
 }
 
+/// The widget state of a list last drawn with row `offset` at the top.
+///
+/// A fresh state every frame scrolled the selection to the nearest edge
+/// again, so the click that selects a row moved the list under the pointer
+/// and the second press of a double click hit another item (#189). Read
+/// `ListState::offset` back after the render and keep it with the list.
+///
+/// `heights` are the rows' heights. The offset is pulled back when there is
+/// room under the last row: the pane grew or the list got shorter.
+pub(crate) fn list_state(
+    offset: usize,
+    sel: usize,
+    heights: impl DoubleEndedIterator<Item = u16> + ExactSizeIterator,
+    pane: u16,
+) -> ratatui::widgets::ListState {
+    let last = heights.len().saturating_sub(1);
+    let mut room = pane;
+    let mut lowest = heights.len();
+    for height in heights.rev() {
+        if height > room {
+            break;
+        }
+        room -= height;
+        lowest -= 1;
+    }
+    ratatui::widgets::ListState::default()
+        .with_offset(offset.min(lowest).min(last))
+        .with_selected(Some(sel.min(last)))
+}
+
 /// Cached list rows (#23): the list renderers used to format every row on
 /// every frame — `truncate`, chip, width measure, pad — though only a pane's
 /// worth are on screen, and while anything loads those frames come eight a
@@ -285,6 +315,8 @@ pub struct ThreadListState {
     /// footer. 0 means "unknown", and the footer is then omitted.
     pub total: u64,
     pub sel: usize,
+    /// The row at the top of the pane in the last frame (`list_state`).
+    pub offset: usize,
     /// Body rows the last render could show, stamped by the renderer: what
     /// "enough to fill the pane" means for the fill loop.
     pub visible: usize,
@@ -585,6 +617,8 @@ pub struct ConversationsState {
     /// back to a bare count.
     pub total: u64,
     pub sel: usize,
+    /// The row at the top of the pane in the last frame (`list_state`).
+    pub offset: usize,
     pub loading: bool,
     pub error: Option<String>,
     /// The built rows (title + meta per conversation), keyed by width + data
@@ -669,6 +703,8 @@ pub struct AlertsState {
     pub load_id: u64,
     pub alerts: Vec<Alert>,
     pub sel: usize,
+    /// The row at the top of the pane in the last frame (`list_state`).
+    pub offset: usize,
     pub loading: bool,
     pub error: Option<String>,
     /// The built rows, keyed by width + data fingerprint (#23).
@@ -763,6 +799,8 @@ pub struct SearchState {
     /// fall back to `results.len()`.
     pub total: u64,
     pub sel: usize,
+    /// The row at the top of the pane in the last frame (`list_state`).
+    pub offset: usize,
     pub loading: bool,
     pub error: Option<String>,
     /// Which in-flight load this screen is waiting on: the `App`-wide
@@ -809,6 +847,8 @@ pub struct MediaListState {
     pub categories: Vec<MediaCategory>,
     /// 0 is "All media"; 1.. index `categories`.
     pub cat_sel: usize,
+    /// The row at the top of the pane in the last frame (`list_state`).
+    pub cat_offset: usize,
     pub focus: MediaPane,
     /// `None` is the whole gallery, `Some(id)` one category.
     pub category: Option<u32>,
@@ -846,6 +886,8 @@ pub struct ResourceListState {
     pub last_page: u32,
     pub total: u64,
     pub sel: usize,
+    /// The row at the top of the pane in the last frame (`list_state`).
+    pub offset: usize,
     pub loading: bool,
     /// Identity of the current resource-page request.
     pub load_id: u64,
@@ -951,6 +993,8 @@ pub struct DraftRow {
 pub struct DraftsState {
     pub rows: Vec<DraftRow>,
     pub sel: usize,
+    /// The row at the top of the pane in the last frame (`list_state`).
+    pub offset: usize,
     /// The built rows (label + optional preview), keyed by width + data
     /// fingerprint (#23).
     pub row_cache: RowCache<(

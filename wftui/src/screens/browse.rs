@@ -837,7 +837,8 @@ pub(crate) fn render_thread_panel(
             });
         rows.iter().map(|l| ListItem::new(l.clone())).collect()
     };
-    let mut state = ListState::default().with_selected(Some(s.sel.min(s.threads.len() - 1)));
+    let rows = std::iter::repeat_n(1, s.threads.len());
+    let mut state = super::list_state(s.offset, s.sel, rows, list_area.height);
     // What "enough rows to fill the pane" means for the fill loop (#699).
     s.visible = list_area.height as usize;
     let list = List::new(items);
@@ -850,7 +851,8 @@ pub(crate) fn render_thread_panel(
     // `offset` is read back AFTER the render: that is when the widget has
     // scrolled it to keep the selection visible, and a hit map built off a
     // stale offset points at the wrong threads.
-    hits.rows(list_area, state.offset(), s.threads.len(), Hit::Row);
+    s.offset = state.offset();
+    hits.rows(list_area, s.offset, s.threads.len(), Hit::Row);
 }
 
 // ================= Home =================
