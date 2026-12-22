@@ -1429,6 +1429,7 @@ impl App {
     }
 
     fn draw(&mut self, f: &mut Frame) {
+        self.refresh_draft_rows();
         // The three zones of DESIGN.md: header band, body, key bar + status.
         let [top, body, keys, status] = Layout::vertical([
             Constraint::Length(1),
@@ -2149,6 +2150,24 @@ impl App {
         rows
     }
 
+    /// Bring the drafts list up to date with the drafts, if it is on top.
+    /// Every frame does this (#178): a draft leaves by being sent, discarded
+    /// or dropped by a sync, and none of those knows about the list.
+    fn refresh_draft_rows(&mut self) {
+        if !matches!(self.screens.last(), Some(Screen::Drafts(_))) {
+            return;
+        }
+        let rows = self.draft_rows();
+        if let Some(Screen::Drafts(d)) = self.screens.last_mut() {
+            let selected = d.rows.get(d.sel).map(|row| row.key);
+            d.sel = rows
+                .iter()
+                .position(|row| Some(row.key) == selected)
+                .unwrap_or_else(|| d.sel.min(rows.len().saturating_sub(1)));
+            d.rows = rows;
+        }
+    }
+
     fn open_drafts(&mut self) {
         let rows = self.draft_rows();
         self.push_screen(Screen::Drafts(screens::DraftsState {
@@ -2166,8 +2185,14 @@ impl App {
     /// id, not the object.
     fn resume_draft(&mut self, key: common::drafts::DraftKey) {
         use common::drafts::DraftKey;
-        let draft = self.drafts.get(&key).cloned();
-        let label = draft.as_ref().map(|d| d.label.clone()).unwrap_or_default();
+        // Without its draft an edit has no text at all, and saving that would
+        // replace the live post (#178).
+        let Some(draft) = self.drafts.get(&key).cloned() else {
+            self.set_status("That draft is no longer here.");
+            self.refresh_draft_rows();
+            return;
+        };
+        let label = draft.label;
         match key {
             DraftKey::ThreadReply(thread_id) => {
                 self.push_screen(Screen::Compose(screens::ComposeState {
@@ -2199,19 +2224,12 @@ impl App {
                 }));
             }
             DraftKey::EditPost(post_id) => {
-                let thread_id = draft.as_ref().and_then(|d| d.edit_thread_id).unwrap_or(0);
-                let thread_title = draft
-                    .as_ref()
-                    .and_then(|d| d.edit_thread_title.clone())
-                    .unwrap_or(label);
+                let thread_id = draft.edit_thread_id.unwrap_or(0);
+                let thread_title = draft.edit_thread_title.unwrap_or(label);
                 // Legacy edit drafts have no baseline metadata. Starting the
                 // seed at their current body is the safe fallback: ^X must
                 // never turn a resumed edit into an empty post.
-                let seed_body = draft
-                    .as_ref()
-                    .and_then(|d| d.edit_seed_body.clone())
-                    .or_else(|| draft.as_ref().map(|d| d.body.clone()))
-                    .unwrap_or_default();
+                let seed_body = draft.edit_seed_body.unwrap_or(draft.body);
                 self.push_screen(Screen::Compose(screens::ComposeState {
                     target: Some(ComposeTarget::EditPost {
                         post_id,
@@ -8973,6 +8991,63 @@ mod tests {
                 _ => panic!("expected the form"),
             }
         }
+    }
+
+    /// #178: the list is what is there, whenever it is on top. It kept the
+    /// row of a draft that had been sent from the composer above it.
+    #[tokio::test]
+    async fn a_sent_draft_leaves_the_drafts_list() {
+        use common::drafts::DraftKey;
+        let mut app = test_app();
+        app.screens.push(screens::home_state(false));
+        for (key, body) in [
+            (DraftKey::EditPost(5), "an edit"),
+            (DraftKey::ThreadReply(7), "a reply"),
+        ] {
+            app.drafts.insert(
+                key,
+                common::drafts::Draft {
+                    body: body.into(),
+                    saved_at: key.xf_key().map_or(1, |_| 2),
+                    ..Default::default()
+                },
+            );
+        }
+        app.open_drafts();
+        if let Some(Screen::Drafts(d)) = app.screens.last_mut() {
+            d.sel = 1;
+        }
+        app.execute_action(Action::ResumeDraft(DraftKey::ThreadReply(7)));
+        app.handle_msg(Msg::ReplySent {
+            composer: DraftKey::ThreadReply(7),
+            result: Ok(Post::default()),
+        });
+        while !matches!(app.screens.last(), Some(Screen::Drafts(_))) {
+            assert!(app.pop_screen(), "the list is still below");
+        }
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 20)).unwrap();
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let Some(Screen::Drafts(d)) = app.screens.last() else {
+            panic!("expected the list");
+        };
+        let keys: Vec<_> = d.rows.iter().map(|r| r.key).collect();
+        assert_eq!(keys, [DraftKey::EditPost(5)]);
+        assert_eq!(d.sel, 0, "the selection stays on the draft it was on");
+    }
+
+    /// #178, the dangerous half: a row whose draft is gone opened an empty
+    /// editor over the live post, and saving that would have replaced it.
+    #[tokio::test]
+    async fn a_draft_that_is_gone_is_not_opened() {
+        let mut app = test_app();
+        app.screens.push(screens::home_state(false));
+        app.execute_action(Action::ResumeDraft(common::drafts::DraftKey::EditPost(5)));
+        assert!(
+            !app.screens.iter().any(|s| matches!(s, Screen::Compose(_))),
+            "an editor with nothing in it was opened over the post"
+        );
+        assert!(app.status.contains("no longer"), "{}", app.status);
     }
 
     /// A kind this build cannot map — a report draft, or one an add-on adds

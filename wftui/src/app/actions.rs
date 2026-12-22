@@ -237,13 +237,7 @@ impl App {
                 self.set_status("Draft deleted.");
                 // Rebuild in place rather than popping: deleting one draft
                 // should leave you looking at the rest.
-                if let Some(Screen::Drafts(_)) = self.screens.last() {
-                    let rows = self.draft_rows();
-                    if let Some(Screen::Drafts(d)) = self.screens.last_mut() {
-                        d.sel = d.sel.min(rows.len().saturating_sub(1));
-                        d.rows = rows;
-                    }
-                }
+                self.refresh_draft_rows();
             }
             Action::DiscardDraft => {
                 if let Some(Screen::Compose(c)) = self.screens.last()

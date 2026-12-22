@@ -970,7 +970,13 @@ pub fn window_lines(
     (start..end)
         .filter_map(|i| wrap.row(i))
         .map(|r| {
-            let row: String = chars[r.start..r.end].iter().collect();
+            // The caret model counts a tab as one cell, and ratatui draws a
+            // control character as none (#182). The text keeps it: an edit
+            // must not rewrite a post's indentation.
+            let row: String = chars[r.start..r.end]
+                .iter()
+                .map(|c| if c.is_control() { ' ' } else { *c })
+                .collect();
             Line::from(Span::styled(row, style))
         })
         .collect()
