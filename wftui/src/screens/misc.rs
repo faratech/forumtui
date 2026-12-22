@@ -825,6 +825,9 @@ pub fn compose_key(s: &mut super::ComposeState, key: KeyEvent) -> Action {
                 }
                 s.file_prompt = Some(String::new());
                 s.file_prompt_cursor = 0;
+                // The prompt is a row of the editor, which the narrow
+                // layout's preview replaces (#183).
+                s.preview = false;
                 return Action::None;
             }
             KeyCode::Char('y') | KeyCode::Char('v') => {
@@ -1057,6 +1060,17 @@ pub fn compose_hints(s: &super::ComposeState) -> Hints {
     // sign-in screen follows while it is busy.
     if s.busy {
         return Hints::new(&[], 0);
+    }
+    // The path prompt takes every key while it is up (#183).
+    if s.file_prompt.is_some() {
+        return Hints::new(
+            &[
+                ("Enter", "attach this file"),
+                ("^Y", "paste"),
+                ("Esc", "cancel"),
+            ],
+            0,
+        );
     }
     let is_new_thread = matches!(s.target, Some(ComposeTarget::NewThread { .. }));
     let primary = if is_new_thread { "post thread" } else { "send" };
@@ -1387,16 +1401,16 @@ fn draw_editor_panel(
         }
     }
 
-    if is_new_thread && s.title_field {
+    if s.file_prompt.is_some() {
+        // The prompt set the cursor on its own row above; neither the title
+        // (#183) nor the body may take it back — the typist is editing the
+        // path (#34; the prompt's caret never showed before this).
+    } else if is_new_thread && s.title_field {
         let (_, cur_col) = compose_title_window(s, chunks[0].width);
         let label_w = chrome::cell_width(COMPOSE_TITLE_LABEL) as u16;
         let cur_x =
             (chunks[0].x + label_w + cur_col).min(chunks[0].x + chunks[0].width.saturating_sub(1));
         f.set_cursor_position((cur_x, chunks[0].y));
-    } else if s.file_prompt.is_some() {
-        // The prompt set the cursor on its own row above; the body's caret
-        // must not take it back — the typist is editing the path, not the
-        // draft (#34; the prompt's caret never showed before this).
     } else {
         let cur_x =
             (body_area.x + caret_col as u16).min(body_area.x + body_area.width.saturating_sub(1));
@@ -5203,6 +5217,33 @@ mod tests {
         let row: Vec<char> = rows[y as usize].chars().collect();
         assert_eq!(row[x as usize - 3..x as usize], ['a', ' ', 'b']);
         assert_eq!(s.body, "a\tb", "the text itself keeps the tab");
+    }
+
+    /// #183: the path prompt owns the keyboard, so the bar names its keys,
+    /// the caret is in it, and it is on screen.
+    #[test]
+    fn the_file_prompt_shows_its_own_keys_and_caret() {
+        let ctrl_f = KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL);
+        let mut s = ComposeState {
+            target: Some(ComposeTarget::NewThread { node_id: 2 }),
+            title: "A title".into(),
+            title_field: true,
+            preview: true,
+            ..Default::default()
+        };
+        compose_key(&mut s, ctrl_f);
+        let shown: Vec<String> = compose_hints(&s)
+            .keys
+            .iter()
+            .map(|(key, _)| key.to_string())
+            .collect();
+        assert!(shown.iter().any(|k| k == "Enter"), "{shown:?}");
+        assert!(!shown.iter().any(|k| k == "^S" || k == "^O"), "{shown:?}");
+        let (rows, (_, y)) = render_compose_probe(&mut s, 80, 20);
+        assert!(
+            rows[y as usize].contains("Attach file:"),
+            "the caret is on row {y}: {rows:#?}"
+        );
     }
 
     /// #709: `^F` opens a path prompt (a terminal has no file picker), the
