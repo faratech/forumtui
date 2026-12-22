@@ -821,9 +821,46 @@ fn ends_with_newline(chunks: &[Chunk]) -> bool {
     })
 }
 
+/// End the current line, unless it has ended already.
+fn break_line(out: &mut Vec<Chunk>, style: &Style) {
+    if !out.is_empty() && !ends_with_newline(out) {
+        out.push(Chunk::Text("\n".into(), style.clone()));
+    }
+}
+
+/// A quote, a list or a code block starts below what is in front of it, as
+/// on the site (#197). An open link's label is in front of it too.
+fn start_block(out: &mut Vec<Chunk>, pending: &mut Option<(String, String, usize)>, style: &Style) {
+    flush_before_chunk(out, pending, style);
+    break_line(out, style);
+}
+
+/// Does the source break the line here itself? Then a block adds no break of
+/// its own, which would show as an empty line.
+fn at_line_break(rest: &str) -> bool {
+    rest.starts_with(['\n', '\r'])
+}
+
+/// The same after a block, where the closing tags of what is around it may
+/// come first. The end of the post needs no break either.
+fn ends_line(mut rest: &str) -> bool {
+    while let Some(close) = rest
+        .strip_prefix("[/")
+        .and_then(|name| name.split_once(']'))
+        .filter(|(name, _)| is_tag_name(name))
+    {
+        rest = close.1;
+    }
+    rest.is_empty() || at_line_break(rest)
+}
+
 fn emit_list_marker(out: &mut Vec<Chunk>, stack: &mut Frames, style: Style) {
     let marker = match stack.list() {
-        Some(kind) => kind.next_marker(),
+        Some(kind) => {
+            // An item is a line of its own (#197).
+            break_line(out, &style);
+            kind.next_marker()
+        }
         None => "• ".to_string(),
     };
     let mut st = style;
@@ -947,6 +984,7 @@ pub fn render_at(src: &str, origin: &str) -> Vec<Chunk> {
                     }
                     "code" | "php" | "html" => {
                         let (inner, close_len) = take_until_close(rest, &tag_lower);
+                        start_block(&mut out, &mut link_label, &style);
                         let mut st = style.clone();
                         st.code = true;
                         if let Some(v) = &value {
@@ -972,17 +1010,22 @@ pub fn render_at(src: &str, origin: &str) -> Vec<Chunk> {
                     }
                     "quote" => {
                         let byline = value.filter(|v| !v.trim().is_empty());
+                        if byline.is_some() || !at_line_break(rest) {
+                            start_block(&mut out, &mut link_label, &style);
+                        }
                         if let Some(by) = &byline {
                             let (author, _) = parse_quote_byline(by);
                             let mut st = style.clone();
                             st.italic = true;
-                            flush_before_chunk(&mut out, &mut link_label, &style);
                             out.push(Chunk::Text(format!("{author} wrote:\n"), st));
                         }
                         push_frame(&mut stack, &mut counts, &mut style, Frame::Quote { byline });
                     }
                     "list" => {
                         let kind = ListKind::from_attr(value.as_deref());
+                        if !at_line_break(rest) {
+                            start_block(&mut out, &mut link_label, &style);
+                        }
                         push_frame(&mut stack, &mut counts, &mut style, Frame::List(kind));
                     }
                     "spoiler" | "ispoiler" => {
@@ -1347,6 +1390,19 @@ pub fn render_at(src: &str, origin: &str) -> Vec<Chunk> {
                         {
                             flush_before_chunk(&mut out, &mut link_label, &style);
                             out.push(Chunk::Text("\n".into(), style.clone()));
+                        }
+                    }
+                    "quote" | "list" => {
+                        if !pop_matching(
+                            &mut stack,
+                            &mut counts,
+                            &mut style,
+                            &mut links,
+                            &tag_lower,
+                        ) {
+                            emit_text(&mut out, raw_tag, style.clone(), &mut link_label);
+                        } else if !ends_line(rest) {
+                            start_block(&mut out, &mut link_label, &style);
                         }
                     }
                     // XF's hr is self-contained: the news template writes
@@ -2349,6 +2405,51 @@ mod tests {
                     large / small.max(0.001)
                 );
             }
+        }
+    }
+
+    /// #197: a quote, a code block and a list start and end on lines of
+    /// their own, whatever the author typed around them.
+    #[test]
+    fn block_tags_do_not_run_into_the_text_around_them() {
+        let text = |src: &str| {
+            render(src)
+                .iter()
+                .map(|c| match c {
+                    Chunk::Text(t, _) | Chunk::Link(t, _, _) => t.as_str(),
+                    _ => "",
+                })
+                .collect::<String>()
+        };
+        for (src, want) in [
+            (
+                "Thanks![QUOTE=\"Bob\"]x[/QUOTE]It worked",
+                "Thanks!\nBob wrote:\nx\nIt worked",
+            ),
+            ("Thanks![QUOTE]x[/QUOTE]It worked", "Thanks!\nx\nIt worked"),
+            ("Run[CODE]dir[/CODE]first", "Run\ndir\nfirst"),
+            (
+                "Run[CODE=cmd]dir[/CODE]first",
+                "Run\n[cmd code]\ndir\nfirst",
+            ),
+            ("Try[LIST][*]a[/LIST]then", "Try\n\u{2022} a\nthen"),
+            ("[LIST][*]a[*]b[/LIST]", "\u{2022} a\n\u{2022} b"),
+            // Two quotes, one in the other.
+            (
+                "[QUOTE=A][QUOTE=B]x[/QUOTE]y[/QUOTE]z",
+                "A wrote:\nB wrote:\nx\ny\nz",
+            ),
+            // The link in front is a line of its own as well.
+            ("[URL=https://a.test]a[/URL][QUOTE]x[/QUOTE]", "a\nx"),
+            // Where the source breaks the line already, nothing is added.
+            ("a\n[QUOTE]x[/QUOTE]\nb", "a\nx\nb"),
+            ("[B]a\n[QUOTE]x[/QUOTE][/B]\nb", "a\nx\nb"),
+            ("a[QUOTE]\nx\n[/QUOTE]b", "a\nx\nb"),
+            ("a[LIST]\n[*]x\n[/LIST]b", "a\n\u{2022} x\nb"),
+            ("a\r\n[QUOTE]x[/QUOTE]\r\nb", "a\r\nx\r\nb"),
+            ("[QUOTE]x[/QUOTE]", "x"),
+        ] {
+            assert_eq!(text(src), want, "{src:?}");
         }
     }
 
