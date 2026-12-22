@@ -718,8 +718,10 @@ pub fn render_resource_view(
         );
         return;
     }
-    if s.width != inner.width {
+    let minute = super::age_minute();
+    if s.width != inner.width || s.built_minute != minute {
         s.width = inner.width;
+        s.built_minute = minute;
         rebuild_resource_lines(s, theme, g);
     }
     let max_scroll = s.lines.len().saturating_sub(inner.height as usize);
@@ -1429,6 +1431,45 @@ pub fn drafts_key(s: &mut super::DraftsState, key: KeyEvent) -> Action {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #166: the page says how old the resource is, and stays open.
+    #[test]
+    fn the_resource_page_ages_with_the_clock() {
+        use ratatui::backend::TestBackend;
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        let mut s = ResourceViewState {
+            id: 1,
+            resource: Some(common::models::Resource {
+                resource_id: 1,
+                title: "Handy tool".into(),
+                resource_date: now,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let draw = |s: &mut ResourceViewState| {
+            let mut term = ratatui::Terminal::new(TestBackend::new(80, 24)).expect("terminal");
+            term.draw(|f| {
+                let mut hits = HitMap::default();
+                render_resource_view(
+                    s,
+                    f,
+                    f.area(),
+                    &Theme::truecolor(),
+                    &crate::glyph::UNICODE,
+                    &mut hits,
+                );
+            })
+            .expect("draw");
+            term.backend().to_string()
+        };
+        assert!(draw(&mut s).contains("now"));
+        // An hour goes by: the date is an hour old, the layout an hour stale.
+        s.resource.as_mut().expect("resource").resource_date = now - 3600;
+        s.built_minute = s.built_minute.saturating_sub(60);
+        let later = draw(&mut s);
+        assert!(later.contains("1h"), "{later}");
+    }
 
     /// #59: the drafts list is a pushed screen like every other, so `q`
     /// (and h/Left) goes back one level - including on an empty list,

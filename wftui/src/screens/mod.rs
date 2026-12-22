@@ -708,15 +708,16 @@ pub struct ConversationViewState {
     pub view_rows: usize,
     pub sel_msg: usize,
     pub msg_line_offsets: Vec<usize>,
-    /// What `lines`/`msg_line_offsets` were last built for: the pane width
-    /// and the spoiler flag. `None` forces a rebuild — every writer of
+    /// What `lines`/`msg_line_offsets` were last built for: the pane width,
+    /// the spoiler flag and the minute, because the headers say how old each
+    /// message is (#166). `None` forces a rebuild — every writer of
     /// `messages` clears it. Both the Inbox pane and the standalone screen
     /// used to re-wrap and re-parse every message on every frame (issue
     /// #522). The selected message is deliberately NOT part of the key
     /// (#25): the accent gutter is painted onto the visible rows at draw
     /// time, so stepping through a DM with `n` no longer re-parses every
     /// message.
-    pub built: Option<(u16, bool)>,
+    pub built: Option<(u16, bool, u64)>,
     pub loading: bool,
     pub error: Option<String>,
     /// `[SPOILER]` bodies in the messages render hidden until `x` flips
@@ -1082,6 +1083,9 @@ pub struct ResourceViewState {
     /// The laid-out page; rebuilt when the pane's width changes.
     pub lines: Vec<ratatui::text::Line<'static>>,
     pub width: u16,
+    /// The minute `lines` was laid out in: the header says how old the
+    /// resource is (#166).
+    pub built_minute: u64,
     pub scroll: usize,
     pub links: Vec<String>,
     /// `(line, index into `links`)` for each `[n] url` row, so a click on one

@@ -905,10 +905,11 @@ impl ConversationViewState {
         // PREVIOUS page's message count, and paging/reload can shrink the
         // list out from under it before this next rebuild runs (issue #534).
         self.sel_msg = self.sel_msg.min(self.messages.len().saturating_sub(1));
-        if self.built == Some((width, self.reveal_spoilers)) {
+        let key = Some((width, self.reveal_spoilers, super::age_minute()));
+        if self.built == key {
             return;
         }
-        self.built = Some((width, self.reveal_spoilers));
+        self.built = key;
         let width = width.max(1) as usize;
         let body_w = width.saturating_sub(3).max(4);
         let mut lines: Vec<Line<'static>> = Vec::new();
@@ -1603,6 +1604,37 @@ pub fn render_new_conversation(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #166: a conversation left open keeps telling the right ages.
+    #[test]
+    fn message_ages_move_with_the_clock() {
+        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        let mut v = ConversationViewState {
+            messages: vec![common::models::ConversationMessage {
+                message_id: 1,
+                username: "kemical".into(),
+                message: "hello".into(),
+                message_date: now,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let head = |v: &mut ConversationViewState| {
+            v.rebuild_message_lines(&Theme::truecolor(), &crate::glyph::UNICODE, 60);
+            v.lines[0]
+                .spans
+                .iter()
+                .map(|s| s.content.as_ref())
+                .collect::<String>()
+        };
+        assert!(head(&mut v).ends_with("now"));
+        v.messages[0].message_date = now - 3600;
+        if let Some(built) = &mut v.built {
+            built.2 = built.2.saturating_sub(60);
+        }
+        let later = head(&mut v);
+        assert!(later.ends_with("1h"), "{later:?}");
+    }
 
     /// #58: Enter and m act on the selected row of the tab's list, so an
     /// empty list must not advertise them - they were caps on the bar that
