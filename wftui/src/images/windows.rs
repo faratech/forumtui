@@ -68,7 +68,7 @@ pub(super) fn detect(hint: Option<Tier>) -> ratatui_image::picker::Picker {
 }
 
 fn picker_for(policy: Policy) -> ratatui_image::picker::Picker {
-    // 11.x has no font-size setter. This is its only public constructor for
+    // 12.x has no font-size setter. This is its only public constructor for
     // supplying a measured size without starting its stdio reader thread.
     #[allow(deprecated)]
     let mut picker = ratatui_image::picker::Picker::from_fontsize(policy.font.into());

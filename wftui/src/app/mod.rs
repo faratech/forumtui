@@ -3154,7 +3154,7 @@ fn emit_raw(s: &str) {
 /// alone (CLAUDE.md hard rules 1 and 5).
 ///
 /// ratatui 0.30 replaced the `Cell::skip` bool with `Cell::diff_option`, and
-/// ratatui-image 11 uses two of its variants: `ForcedWidth(1)` on the anchor
+/// ratatui-image uses two of its variants: `ForcedWidth(1)` on the anchor
 /// cell that carries the escape payload, `Skip` on every cell the image
 /// covers. Nothing in ratatui-widgets sets a diff option on ordinary text, so
 /// "diff option is not `None`" is exactly "this cell is not text".

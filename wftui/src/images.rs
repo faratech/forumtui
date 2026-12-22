@@ -1124,7 +1124,7 @@ pub fn decode(
         .decode()
         .map_err(|e| e.to_string())?;
     let px = (img.width(), img.height());
-    // ratatui-image 11 takes the target box as a `Size`, not a `Rect` (9 took
+    // ratatui-image takes the target box as a `Size`, not a `Rect` (9 took
     // a Rect and ignored its origin).
     let decoded = picker
         .new_protocol(
