@@ -253,13 +253,20 @@ impl StoredDrafts {
         }
     }
 
-    fn trim_drafts(&mut self, protect_dirty: bool) {
+    /// Drop what does not fit in `MAX_DRAFTS`. The oldest go first, but only
+    /// after everything the website has a copy of: an unsynced draft, and an
+    /// edit, which is never synced, exist nowhere else (#181). `just_saved`
+    /// is what the writer has this moment left, and goes last of all.
+    fn trim_drafts(&mut self, just_saved: &[DraftKey]) {
         let mut keys: Vec<_> = self
             .drafts
             .iter()
             .map(|(key, draft)| {
-                let dirty = protect_dirty && self.operations.contains_key(key);
-                (key.clone(), draft.saved_at, dirty)
+                let slot = DraftKey::from_key(key);
+                let only_here = self.operations.contains_key(key)
+                    || slot.is_none_or(|slot| slot.xf_key().is_none());
+                let fresh = slot.is_some_and(|slot| just_saved.contains(&slot));
+                (key.clone(), draft.saved_at, (fresh, only_here))
             })
             .collect();
         keys.sort_by(|a, b| {
@@ -452,7 +459,8 @@ impl Store {
             }
         }
         // Eviction is local capacity management, not a website delete.
-        stored.trim_drafts(false);
+        let saved: Vec<DraftKey> = changes.iter().map(|(key, _)| *key).collect();
+        stored.trim_drafts(&saved);
         self.write_locked(&stored)?;
         Ok(changed)
     }
@@ -536,7 +544,7 @@ impl Store {
         }
         // A remote list must not evict unsynced local words merely because
         // its unrelated drafts carry newer server timestamps.
-        stored.trim_drafts(true);
+        stored.trim_drafts(&[]);
         let accepted = stored.drafts.contains_key(&key.as_key()) || draft.too_big_to_persist();
         self.write_locked(&stored)?;
         Ok(accepted)
@@ -790,6 +798,33 @@ mod tests {
             !back.contains_key(&DraftKey::ThreadReply(0)),
             "oldest evicted"
         );
+    }
+
+    /// #181: when the file is full, what goes first is what exists somewhere
+    /// else. An edit is never on the website, and the draft being saved is
+    /// the one the writer has just left.
+    #[test]
+    fn eviction_spares_words_that_are_only_here() {
+        let store = Store::with_path(scratch("evict"));
+        let edit = DraftKey::EditPost(5);
+        store
+            .apply(&owner(), &[(edit, Some(draft("an old edit", 1)))])
+            .unwrap();
+        for i in 0..MAX_DRAFTS as u32 + 4 {
+            let key = DraftKey::ThreadReply(i);
+            let op = store
+                .apply(&owner(), &[(key, Some(draft("b", 100 + i as i64)))])
+                .unwrap()[&key];
+            assert!(store.settle(&owner(), key, op).unwrap());
+        }
+        let last = DraftKey::ThreadReply(900);
+        store
+            .apply(&owner(), &[(last, Some(draft("a clock set back", 2)))])
+            .unwrap();
+        let back = store.load(&owner());
+        assert_eq!(back.len(), MAX_DRAFTS);
+        assert!(back.contains_key(&edit), "the only copy of an edit is gone");
+        assert!(back.contains_key(&last), "the draft just saved is gone");
     }
 
     /// A corrupt convenience file must never stand between the user and the
