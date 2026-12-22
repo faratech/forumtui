@@ -794,6 +794,9 @@ pub fn compose_key(s: &mut super::ComposeState, key: KeyEvent) -> Action {
                 }
             }
             KeyCode::Char('x') if s.resumed => {
+                if s.uploading {
+                    return Action::Notice("Still uploading — one moment.".into());
+                }
                 // #715: this composer opened onto a recovered draft the user
                 // does not want. Put back what it would have shown without
                 // one — for an edit that is the post's current text, so
@@ -803,6 +806,11 @@ pub fn compose_key(s: &mut super::ComposeState, key: KeyEvent) -> Action {
                 s.title_cursor = s.title.chars().count();
                 s.body_cursor = s.body.chars().count();
                 s.resumed = false;
+                // The draft's files go with it. Left here, its key put them
+                // on the next thing sent from this composer (#176).
+                s.attachment_key = None;
+                s.attachments.clear();
+                s.remote_attachments = false;
                 return Action::DiscardDraft;
             }
             KeyCode::Char('f') => {
@@ -5131,6 +5139,29 @@ mod tests {
             )
         });
         assert!(found, "the sign-in link must be clickable");
+    }
+
+    /// #176: the discarded draft's files are attached to the next post if its
+    /// key stays behind.
+    #[test]
+    fn discarding_a_draft_forgets_its_files() {
+        let ctrl_x = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL);
+        let mut s = ComposeState {
+            resumed: true,
+            attachment_key: Some("draft-key".into()),
+            attachments: vec![Attachment::default()],
+            remote_attachments: true,
+            ..reply_state("old draft")
+        };
+        // An upload still running would bring the key back.
+        s.uploading = true;
+        assert!(matches!(compose_key(&mut s, ctrl_x), Action::Notice(_)));
+        assert_eq!(s.body, "old draft");
+        s.uploading = false;
+        assert!(matches!(compose_key(&mut s, ctrl_x), Action::DiscardDraft));
+        assert_eq!(s.attachment_key, None);
+        assert!(s.attachments.is_empty());
+        assert!(!s.remote_attachments);
     }
 
     /// #709: `^F` opens a path prompt (a terminal has no file picker), the
