@@ -402,6 +402,9 @@ impl Store {
         let _lock = crate::token::lock_store(&self.path)?;
         let mut stored = self.read_locked()?;
         if stored.owner.as_ref() != Some(owner) {
+            if stored.owner.is_some() {
+                self.sweep_leftovers();
+            }
             stored.version = 3;
             stored.owner = Some(owner.clone());
             stored.drafts.clear();
@@ -645,8 +648,39 @@ impl Store {
             stored.revisions.clear();
             // Keep the global revision even when the account is cleared.
             self.write_locked(&stored)?;
+            self.sweep_leftovers();
         }
         Ok(())
+    }
+
+    /// Remove every other file this store has left beside itself once its
+    /// account is gone (#186): the backup of an older format, an unreadable
+    /// store set aside and orphaned temp files can all hold draft text, and
+    /// each draft ever relayed left a lock file. Called with the store lock
+    /// held, so no temp file here is a write in progress.
+    fn sweep_leftovers(&self) {
+        let (Some(dir), Some(name)) = (self.path.parent(), self.path.file_name()) else {
+            return;
+        };
+        let name = name.to_string_lossy();
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let file = entry.file_name().to_string_lossy().into_owned();
+            let Some(rest) = file.strip_prefix(&*name) else {
+                continue;
+            };
+            if rest.starts_with(".tmp.") || rest == ".corrupt" {
+                let _ = std::fs::remove_file(entry.path());
+            } else if rest.starts_with(".relay-")
+                && let Some(anchor) = file.strip_suffix(".lock")
+                // One that is held is in use by another instance.
+                && let Ok(Some(_held)) = crate::token::try_lock_store(&dir.join(anchor))
+            {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
     }
 
     fn write_private(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
@@ -915,6 +949,46 @@ mod tests {
         assert_eq!(back.len(), MAX_DRAFTS);
         assert!(back.contains_key(&edit), "the only copy of an edit is gone");
         assert!(back.contains_key(&last), "the draft just saved is gone");
+    }
+
+    /// #186: signing out removes the words, wherever this store put them, and
+    /// the per-draft lock files with them.
+    #[test]
+    fn sign_out_leaves_no_draft_text_and_no_lock_files() {
+        let path = scratch("erase");
+        std::fs::write(
+            &path,
+            br#"{"version":2,"owner":{"origin":"http://127.0.0.1:9","user_id":7},"drafts":{"thread:1":{"body":"private words"}},"owed_deletes":[]}"#,
+        )
+        .unwrap();
+        let store = Store::with_path(path.clone());
+        store.activate(&owner()).unwrap();
+        std::fs::write(
+            path.with_file_name("drafts.json.corrupt"),
+            b"{private words",
+        )
+        .unwrap();
+        for i in 0..5 {
+            drop(store.try_relay_lock(DraftKey::ThreadReply(i)).unwrap());
+        }
+        let held = store.try_relay_lock(DraftKey::ThreadReply(9)).unwrap();
+        store.erase(&owner()).unwrap();
+        let mut left: Vec<String> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        assert_eq!(
+            left,
+            [
+                "drafts.json",
+                "drafts.json.lock",
+                "drafts.json.relay-thread-9.lock"
+            ],
+            "a lock somebody holds stays"
+        );
+        drop(held);
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("private"));
     }
 
     /// A corrupt convenience file must never stand between the user and the
