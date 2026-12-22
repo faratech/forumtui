@@ -1171,15 +1171,34 @@ fn compose_header_lines(s: &super::ComposeState, theme: &Theme, width: u16) -> V
             Line::from(Span::styled("Message (Tab = switch field):", theme.dim())),
         ];
     }
-    let label = match &s.target {
-        Some(ComposeTarget::ThreadReply { thread_title, .. }) => thread_title.clone(),
+    // A draft that came from the website has no title for its target (#185).
+    let or_id = |title: &str, kind: &str, id: u32| match title {
+        "" => format!("{kind} #{id}"),
+        title => title.to_string(),
+    };
+    let (verb, label) = match &s.target {
+        Some(ComposeTarget::ThreadReply {
+            thread_id,
+            thread_title,
+        }) => ("To ", or_id(thread_title, "thread", *thread_id)),
         Some(ComposeTarget::ConversationReply {
-            conversation_title, ..
-        }) => conversation_title.clone(),
-        _ => String::new(),
+            conversation_id,
+            conversation_title,
+            ..
+        }) => (
+            "To ",
+            or_id(conversation_title, "conversation", *conversation_id),
+        ),
+        Some(ComposeTarget::EditPost { thread_title, .. }) if thread_title.is_empty() => {
+            ("Editing a post", String::new())
+        }
+        Some(ComposeTarget::EditPost { thread_title, .. }) => {
+            ("Editing a post in ", thread_title.clone())
+        }
+        _ => ("", String::new()),
     };
     let mut meta = vec![
-        Span::styled("To ", theme.dim()),
+        Span::styled(verb, theme.dim()),
         Span::styled(label, theme.base()),
     ];
     if !s.author.is_empty() {
@@ -5258,6 +5277,38 @@ mod tests {
             rows[y as usize].contains("Attach file:"),
             "the caret is on row {y}: {rows:#?}"
         );
+    }
+
+    /// #185: an edit names its thread, and a draft without a title for its
+    /// target still says what it answers.
+    #[test]
+    fn the_composer_header_always_names_its_target() {
+        let header = |target: ComposeTarget| {
+            let mut s = ComposeState {
+                target: Some(target),
+                author: "mira".into(),
+                ..Default::default()
+            };
+            render_compose_probe(&mut s, 80, 20).0[1].clone()
+        };
+        let edit = |title: &str| {
+            header(ComposeTarget::EditPost {
+                post_id: 5,
+                thread_id: 7,
+                thread_title: title.into(),
+            })
+        };
+        assert!(edit("Boot loop").contains("Editing a post in Boot loop"));
+        assert!(
+            edit("").contains("Editing a post \u{b7} as mira"),
+            "{}",
+            edit("")
+        );
+        let reply = header(ComposeTarget::ThreadReply {
+            thread_id: 7,
+            thread_title: String::new(),
+        });
+        assert!(reply.contains("To thread #7"), "{reply}");
     }
 
     /// #709: `^F` opens a path prompt (a terminal has no file picker), the

@@ -9328,6 +9328,17 @@ mod tests {
         );
     }
 
+    /// #185: the upload spinner turns only if the loop knows something moves.
+    #[test]
+    fn an_upload_in_flight_animates() {
+        let mut app = test_app();
+        app.screens.push(Screen::Compose(screens::ComposeState {
+            uploading: true,
+            ..Default::default()
+        }));
+        assert!(app.animation_step().is_some());
+    }
+
     /// #184: an image waits for the typing to stop, but nothing redrew when
     /// it had, so it loaded on the next key press instead.
     #[test]

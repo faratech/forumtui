@@ -1625,7 +1625,9 @@ impl Screen {
             // spinner too — but only while a flow is live.
             Screen::Login(l) => l.busy || matches!(l.stage, LoginStage::Waiting { .. }),
             Screen::Setup(_) => false,
-            Screen::Compose(_) | Screen::NewConversation(_) => false,
+            // The editor's "Uploading…" row has a spinner (#185).
+            Screen::Compose(c) => c.uploading,
+            Screen::NewConversation(_) => false,
         }
     }
 
