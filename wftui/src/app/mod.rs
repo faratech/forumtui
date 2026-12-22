@@ -9339,6 +9339,41 @@ mod tests {
         assert!(stored.contains_key(&DraftKey::ThreadReply(8)));
     }
 
+    /// #226: the site trims what it stores, so its copy of a draft typed here
+    /// can differ from the one here. That does not make it the website's: the
+    /// site also forgets drafts that nobody posted, and these words may exist
+    /// nowhere else.
+    #[tokio::test]
+    async fn a_draft_typed_here_outlives_the_websites_trimmed_copy() {
+        use common::drafts::DraftKey;
+        let (mut app, api) = app_with_website_drafts();
+        app.screens.push(screens::home_state(false));
+        app.reply_to_thread(&Thread {
+            thread_id: 7,
+            title: "T".into(),
+            ..Default::default()
+        });
+        if let Some(Screen::Compose(c)) = app.screens.last_mut() {
+            c.body = "typed here\n".into();
+        }
+        app.pop_screen();
+        settle_session_tasks(&mut app).await;
+        *api.drafts_remote.lock().unwrap() = vec![site_draft("thread-7", "typed here")];
+        app.sync_drafts();
+        settle_session_tasks(&mut app).await;
+        api.drafts_remote.lock().unwrap().clear();
+        app.sync_drafts();
+        settle_session_tasks(&mut app).await;
+
+        let key = DraftKey::ThreadReply(7);
+        let owner = app.draft_owner.clone().unwrap();
+        let stored = app.draft_store.load(&owner);
+        for (place, drafts) in [("memory", &app.drafts), ("disk", &stored)] {
+            let body = drafts.get(&key).map(|draft| draft.body.trim());
+            assert_eq!(body, Some("typed here"), "in {place}");
+        }
+    }
+
     /// The limit of #180: the site lists at most 200 drafts, so a full list
     /// says nothing about the ones that are not in it.
     #[tokio::test]

@@ -148,9 +148,11 @@ pub struct Draft {
     pub edit_thread_title: Option<String>,
     #[serde(default)]
     pub edit_seed_body: Option<String>,
-    /// These words came from the website and have not been touched here. When
-    /// they are gone from the website too, there is nothing left to keep
-    /// (#180); words typed here never are.
+    /// This draft came from the website and no version of it was typed here.
+    /// When it is gone from the website too, there is nothing left to keep
+    /// (#180). Words typed here are never dropped for that, not even once
+    /// the website's version has replaced them: it also forgets drafts that
+    /// nobody posted (#226).
     #[serde(default)]
     pub from_site: bool,
 }
@@ -582,7 +584,7 @@ impl Store {
             let draft = Draft {
                 attachment_key: had.and_then(|had| had.attachment_key.clone()),
                 label: had.map(|had| had.label.clone()).unwrap_or_default(),
-                from_site: true,
+                from_site: had.is_none_or(|had| had.from_site),
                 ..site.clone()
             };
             let had = had.is_some();
