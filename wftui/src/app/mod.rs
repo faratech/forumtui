@@ -1273,6 +1273,16 @@ impl App {
         false
     }
 
+    /// True once when typing in the composer has stopped for long enough to
+    /// load an image it names: the frame that would do it has to be asked
+    /// for (#184), because nothing else happens then.
+    fn preview_settled(&mut self) -> bool {
+        match self.screens.last_mut() {
+            Some(Screen::Compose(c)) => c.preview_cache.take_settled(),
+            _ => false,
+        }
+    }
+
     /// What the next tick would animate, if anything (#674, refined by #24):
     /// `None` when the session is static — the common case — and otherwise a
     /// coarse step per animated thing. The spinner glyph moves at 8 fps and
@@ -1332,6 +1342,9 @@ impl App {
                 dirty = true;
             }
             if self.expire_session_recovery_timeout() {
+                dirty = true;
+            }
+            if self.preview_settled() {
                 dirty = true;
             }
             let step = self.animation_step();
@@ -9313,6 +9326,49 @@ mod tests {
             app.drafts[&common::drafts::DraftKey::ThreadReply(7)].body,
             "seven"
         );
+    }
+
+    /// #184: an image waits for the typing to stop, but nothing redrew when
+    /// it had, so it loaded on the next key press instead.
+    #[test]
+    fn the_preview_asks_for_one_more_frame_once_the_typing_stops() {
+        let mut app = test_app();
+        app.screens.push(Screen::Compose(screens::ComposeState {
+            target: Some(ComposeTarget::ThreadReply {
+                thread_id: 7,
+                thread_title: "t".into(),
+            }),
+            images: crate::images::Policy {
+                tier: crate::images::Tier::Halfblocks,
+                font: (10, 20),
+            },
+            ..Default::default()
+        }));
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(130, 40)).unwrap();
+        // Not `App::draw`, which would stamp this machine's own tier.
+        let mut draw = |app: &mut App| {
+            let (theme, glyphs) = (Theme::truecolor(), glyph::detect());
+            let screen = app.screens.last_mut().unwrap();
+            terminal
+                .draw(|f| {
+                    let area = f.area();
+                    let mut hits = HitMap::default();
+                    screen.render(f, area, &theme, &glyphs, &mut hits);
+                })
+                .unwrap();
+        };
+        draw(&mut app);
+        assert!(!app.preview_settled(), "nothing is waiting");
+        if let Some(Screen::Compose(c)) = app.screens.last_mut() {
+            c.body = "[IMG]http://127.0.0.1:9/a.png[/IMG]".into();
+            c.body_epoch += 1;
+        }
+        draw(&mut app);
+        assert!(!app.preview_settled(), "still typing");
+        std::thread::sleep(Duration::from_millis(520));
+        assert!(app.preview_settled(), "the wait is over: draw once");
+        assert!(!app.preview_settled(), "once, not on every tick");
     }
 
     /// A kind this build cannot map — a report draft, or one an add-on adds

@@ -1470,6 +1470,8 @@ pub struct PreviewCache {
     /// `None` until the first edit. Width/tier/learned-size changes don't
     /// touch this, only the text does; see `settled`.
     last_edit: Option<std::time::Instant>,
+    /// The last frame held an image back until the typing stops.
+    waiting: bool,
 }
 
 impl PreviewCache {
@@ -1510,6 +1512,16 @@ impl PreviewCache {
     fn settled(&self) -> bool {
         self.last_edit
             .is_none_or(|t| t.elapsed() >= Self::EDIT_SETTLE)
+    }
+
+    /// True once when an image that was held back may load now. The caller
+    /// owes the screen a frame: that is what requests it (#184).
+    pub(crate) fn take_settled(&mut self) -> bool {
+        let due = self.waiting && self.settled();
+        if due {
+            self.waiting = false;
+        }
+        due
     }
 }
 
@@ -1746,6 +1758,7 @@ fn draw_preview_panel(
     // fix for issue #530: without this, every keystroke while typing a URL
     // is itself a new, never-seen key and would fetch immediately.
     let mut newly_requested = 0usize;
+    s.preview_cache.waiting = false;
     for slot in &s.preview_cache.slots {
         let y = body.y as usize + slot.line;
         if y + slot.rows as usize > body.bottom() as usize {
@@ -1758,6 +1771,7 @@ fn draw_preview_panel(
         let known = s.preview_cache.requested.contains(&slot.key);
         if !known {
             if !s.preview_cache.settled() {
+                s.preview_cache.waiting = true;
                 continue;
             }
             s.preview_cache.requested.insert(slot.key.clone());
