@@ -5,6 +5,7 @@
 //! pinned by unit tests against the reference artboards. Changing a width here
 //! changes what the reference renders promise, so change the tests with it.
 
+use std::borrow::Cow;
 use std::hash::{Hash, Hasher};
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
@@ -1760,6 +1761,31 @@ impl RuleWidth {
     }
 }
 
+/// `text` as the reader may see it: on the mono tier a hidden spoiler is
+/// covered with blocks, spaces kept so that it wraps the same. Black on
+/// black hides nothing there, where no colour is sent at all (#193).
+fn covered<'a>(
+    text: &'a str,
+    style: &common::bbcode::Style,
+    theme: &Theme,
+    reveal_spoilers: bool,
+    ascii: bool,
+) -> Cow<'a, str> {
+    if !style.spoiler || reveal_spoilers || theme.tier != crate::theme::Tier::Mono {
+        return Cow::Borrowed(text);
+    }
+    let block = if ascii { "#" } else { "\u{2588}" };
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_whitespace() {
+            out.push(c);
+        } else {
+            out.push_str(&block.repeat(cell_width(c.encode_utf8(&mut [0; 4]))));
+        }
+    }
+    Cow::Owned(out)
+}
+
 pub(crate) fn chunk_lines_aligned(
     chunks: &[Chunk],
     links: &mut Vec<String>,
@@ -1778,6 +1804,12 @@ pub(crate) fn chunk_lines_aligned(
     let mut cur_align = common::bbcode::Align::Left;
     let flush_align = |aligns: &mut Vec<common::bbcode::Align>, a: common::bbcode::Align| {
         aligns.push(a);
+    };
+    let span = |text: &str, s: &common::bbcode::Style| {
+        Span::styled(
+            covered(text, s, theme, reveal_spoilers, rule.ascii).into_owned(),
+            style_from(theme, s, reveal_spoilers),
+        )
     };
     for chunk in chunks {
         let chunk_align = match chunk {
@@ -1808,10 +1840,7 @@ pub(crate) fn chunk_lines_aligned(
                         cur_align = chunk_align;
                     }
                     if !seg.is_empty() {
-                        current.push(Span::styled(
-                            seg.to_string(),
-                            style_from(theme, s, reveal_spoilers),
-                        ));
+                        current.push(span(seg, s));
                     }
                 }
             }
@@ -1826,10 +1855,7 @@ pub(crate) fn chunk_lines_aligned(
                         cur_align = chunk_align;
                     }
                     if !seg.is_empty() {
-                        current.push(Span::styled(
-                            seg.to_string(),
-                            style_from(theme, s, reveal_spoilers),
-                        ));
+                        current.push(span(seg, s));
                     }
                 }
                 // A link inside a hidden spoiler dims its marker too: the
@@ -1854,10 +1880,7 @@ pub(crate) fn chunk_lines_aligned(
                 // XF renders <a href=full><img src=thumb></a> — so the
                 // registered link opens the anchor, the picture still paints.
                 links.push(link.clone().unwrap_or_else(|| url.clone()));
-                current.push(Span::styled(
-                    "[image]".to_string(),
-                    style_from(theme, s, reveal_spoilers),
-                ));
+                current.push(span("[image]", s));
                 // The marker dims inside a hidden spoiler like the link
                 // marker does: an invisible picture must not invite o/1-9.
                 let marker_style = if s.spoiler && !reveal_spoilers {
@@ -1868,10 +1891,7 @@ pub(crate) fn chunk_lines_aligned(
                 current.push(Span::styled(format!(" [{}]", links.len()), marker_style));
             }
             Chunk::Attach(id, s) => {
-                current.push(Span::styled(
-                    format!("[attachment {id}]"),
-                    style_from(theme, s, reveal_spoilers),
-                ));
+                current.push(span(&format!("[attachment {id}]"), s));
             }
             // #703: a rule owns its line and spans the pane. XF renders
             // `<hr />`; a fixed run of dashes mid-line is not that.
@@ -4633,6 +4653,37 @@ mod tests {
         s.reveal_spoilers = true;
         s.rebuild_lines(&theme, &UNICODE);
         assert!(caption(&s), "revealed, it is there");
+    }
+
+    /// #193: NO_COLOR sends no colours at all, so black on black is plain
+    /// text there. The mono tier hides the words themselves.
+    #[test]
+    fn a_spoiler_is_hidden_without_colours_too() {
+        let mut s = thread_view_fixture();
+        s.posts[0].message =
+            "before [SPOILER]secret [URL=https://a.test]plans[/URL][/SPOILER] after".into();
+        for glyphs in [&UNICODE, &crate::glyph::ASCII] {
+            s.reveal_spoilers = false;
+            s.width = 0;
+            s.rebuild_lines(&Theme::mono(), glyphs);
+            let body = s.lines.iter().map(text).collect::<Vec<_>>().join("\n");
+            assert!(
+                body.contains("before ") && body.contains(" after"),
+                "{body}"
+            );
+            assert!(!body.contains("secret"), "{body}");
+            assert!(!body.contains("plans"), "{body}");
+            let hidden = body.lines().find(|l| l.contains("before ")).expect("line");
+            if glyphs.ascii {
+                assert!(hidden.contains("###### #####"), "{hidden}");
+            }
+
+            s.reveal_spoilers = true;
+            s.width = 0;
+            s.rebuild_lines(&Theme::mono(), glyphs);
+            let body = s.lines.iter().map(text).collect::<Vec<_>>().join("\n");
+            assert!(body.contains("secret plans"), "{body}");
+        }
     }
 
     /// #65: a hidden block must not leave `run_start` behind, or the tail
