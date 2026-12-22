@@ -951,6 +951,7 @@ impl App {
                 }
             }
             Msg::DraftsLoaded { epoch, drafts } => self.merge_remote_drafts(epoch, drafts),
+            Msg::DraftsMerged { epoch, drafts } => self.adopt_merged_drafts(epoch, drafts),
             Msg::ConvoReplySent { composer, result } => {
                 let (compose_idx, target) = self
                     .screens

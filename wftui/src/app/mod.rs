@@ -31,6 +31,10 @@ const IMAGE_LOAD_CONCURRENCY: usize = crate::images::LOAD_CONCURRENCY;
 /// before the event loop clears it (DESIGN.md: "Toasts (success/error)
 /// replace the left text and clear after 4 s" — issue #571).
 const STATUS_TOAST_SECS: u64 = 4;
+
+/// The most drafts the TuiLink relay lists (`DraftsController::LIST_LIMIT`).
+/// A list this long may be cut off, so nothing follows from what is not in it.
+const SITE_DRAFTS_LIMIT: usize = 200;
 /// How long `session_recovery_pending` may stay open before the event loop's
 /// tick force-clears it as a pure backstop (issue #587/#591): the recheck
 /// task itself now reports back unconditionally — a `ReportGuard` inside it
@@ -412,6 +416,12 @@ pub enum Msg {
     DraftsLoaded {
         epoch: u64,
         drafts: Vec<common::models::RemoteDraft>,
+    },
+    /// The website's list is in the store (`merge_remote_drafts`): what each
+    /// slot it touched holds now.
+    DraftsMerged {
+        epoch: u64,
+        drafts: std::collections::HashMap<common::drafts::DraftKey, Option<common::drafts::Draft>>,
     },
     ConvoReplySent {
         composer: common::drafts::DraftKey,
@@ -2009,6 +2019,7 @@ impl App {
             edit_thread_id,
             edit_thread_title,
             edit_seed_body,
+            from_site: false,
         };
         if draft.is_empty() {
             self.discard_draft_local(key, relay);
@@ -2342,75 +2353,98 @@ impl App {
         });
     }
 
-    /// Import only clean slots. A pending Save protects local words even
-    /// after restart; a pending Delete prevents discarded text reappearing.
+    /// Hand the website's list to the store, which imports it into clean
+    /// slots only: a pending Save protects local words even after restart,
+    /// a pending Delete prevents discarded text reappearing. That is a locked
+    /// read, write and fsync, so it runs off the event loop (#187) and
+    /// `adopt_merged_drafts` gets the outcome.
     fn merge_remote_drafts(&mut self, epoch: u64, remote: Vec<common::models::RemoteDraft>) {
         let Some(owner) = self.draft_owner.clone() else {
             return;
         };
-        for r in remote {
-            let Some(key) = common::drafts::DraftKey::from_xf_key(&r.key) else {
-                continue;
-            };
-            if self
-                .draft_mutations
-                .get(&key)
-                .is_some_and(|mutation| *mutation > epoch)
-            {
+        let complete = remote.len() < SITE_DRAFTS_LIMIT;
+        let listed: Vec<_> = remote
+            .into_iter()
+            .filter_map(|r| {
+                let draft = common::drafts::Draft {
+                    title: r.title,
+                    body: r.message,
+                    saved_at: r.last_update,
+                    remote_attachments: r.has_attachments,
+                    ..Default::default()
+                };
+                Some((common::drafts::DraftKey::from_xf_key(&r.key)?, draft))
+            })
+            .collect();
+        let skip = self
+            .drafts
+            .keys()
+            .copied()
+            .filter(|key| self.keeps_own_draft(key, epoch))
+            .collect();
+        let store = self.draft_store.clone();
+        let tx = self.tx.clone();
+        let generation = self.session_generation;
+        self.spawn_session_task(async move {
+            let merged = tokio::task::spawn_blocking(move || {
+                store.merge_site_list(&owner, &listed, complete, &skip, epoch)
+            })
+            .await;
+            match merged {
+                Ok(Ok(drafts)) => {
+                    tx.send(session_msg(generation, Msg::DraftsMerged { epoch, drafts }))
+                        .ok();
+                }
+                Ok(Err(error)) => tracing::warn!("could not merge website drafts: {error}"),
+                Err(error) => tracing::warn!("merging website drafts stopped: {error}"),
+            }
+        });
+    }
+
+    /// Whether the words in memory for `key` win over a website list taken
+    /// at `epoch`: typed since, or not in the store at all because it could
+    /// not be written or they are too big for it.
+    fn keeps_own_draft(&self, key: &common::drafts::DraftKey, epoch: u64) -> bool {
+        if self
+            .draft_mutations
+            .get(key)
+            .is_some_and(|mutation| *mutation > epoch)
+        {
+            return true;
+        }
+        let pending = self
+            .draft_operations
+            .lock()
+            .expect("lock")
+            .get(key)
+            .copied();
+        pending.is_some_and(|operation| {
+            operation.revision == 0
+                || self
+                    .drafts
+                    .get(key)
+                    .is_some_and(|draft| draft.too_big_to_persist())
+        })
+    }
+
+    /// Take over what the store holds after a merge, except where the words
+    /// here moved on while it ran.
+    fn adopt_merged_drafts(
+        &mut self,
+        epoch: u64,
+        merged: std::collections::HashMap<common::drafts::DraftKey, Option<common::drafts::Draft>>,
+    ) {
+        for (key, draft) in merged {
+            if self.keeps_own_draft(&key, epoch) {
                 continue;
             }
-            let transient = self
-                .draft_operations
-                .lock()
-                .expect("lock")
-                .get(&key)
-                .copied()
-                .is_some_and(|operation| {
-                    operation.revision == 0
-                        || self
-                            .drafts
-                            .get(&key)
-                            .is_some_and(|draft| draft.too_big_to_persist())
-                });
-            if transient {
-                continue;
-            }
-            let draft = common::drafts::Draft {
-                title: r.title,
-                body: r.message,
-                attachment_key: self
-                    .drafts
-                    .get(&key)
-                    .and_then(|draft| draft.attachment_key.clone()),
-                saved_at: r.last_update,
-                remote_attachments: r.has_attachments,
-                label: self
-                    .drafts
-                    .get(&key)
-                    .map(|draft| draft.label.clone())
-                    .unwrap_or_default(),
-                ..Default::default()
-            };
-            match self.draft_store.merge_remote(&owner, key, &draft, epoch) {
-                Ok(true) => {
+            match draft {
+                Some(draft) => {
                     self.drafts.insert(key, draft);
                 }
-                Ok(false) => {
-                    // A sibling may have changed this slot since our list
-                    // started. Adopt its current local copy, never our stale
-                    // remote response or whole-file snapshot.
-                    if let Ok(snapshot) = self.draft_store.snapshot(&owner) {
-                        match snapshot.drafts.get(&key) {
-                            Some(draft) => {
-                                self.drafts.insert(key, draft.clone());
-                            }
-                            None => {
-                                self.drafts.remove(&key);
-                            }
-                        }
-                    }
+                None => {
+                    self.drafts.remove(&key);
                 }
-                Err(error) => tracing::warn!("could not merge website draft {key:?}: {error}"),
             }
         }
         self.draft_mutations.retain(|_, mutation| *mutation > epoch);
@@ -8884,6 +8918,7 @@ mod tests {
                 has_attachments: false,
             }],
         );
+        settle_session_tasks(&mut app).await;
         app.reply_to_thread(&Thread {
             thread_id: 7,
             title: "A thread".into(),
@@ -8924,6 +8959,7 @@ mod tests {
         // whatever the two clocks claim — the stamps cannot order them.
         app.drafts.insert(key, local(5_000));
         app.merge_remote_drafts(app.draft_epoch, vec![remote(1_000)]);
+        settle_session_tasks(&mut app).await;
         assert_eq!(
             app.drafts[&key].body, "remote",
             "an unmutated local copy defers to the site's, skew or no skew"
@@ -8951,6 +8987,7 @@ mod tests {
             *c = snapshot;
         }
         app.merge_remote_drafts(list_epoch, vec![remote(9_000)]);
+        settle_session_tasks(&mut app).await;
         assert_eq!(
             app.drafts[&key].body, "typed after the list",
             "a local save after the list was issued wins on the epoch"
@@ -8991,6 +9028,26 @@ mod tests {
                 _ => panic!("expected the form"),
             }
         }
+    }
+
+    /// Deliver what the spawned session tasks have sent, until they finish.
+    async fn settle_session_tasks(app: &mut App) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                while let Ok(msg) = app.rx.try_recv() {
+                    app.handle_msg(msg);
+                }
+                if app.session_handles.iter().all(|h| h.is_finished()) {
+                    while let Ok(msg) = app.rx.try_recv() {
+                        app.handle_msg(msg);
+                    }
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("session tasks finish");
     }
 
     /// #178: the list is what is there, whenever it is on top. It kept the
@@ -9121,6 +9178,143 @@ mod tests {
         }
     }
 
+    fn site_draft(key: &str, message: &str) -> common::models::RemoteDraft {
+        common::models::RemoteDraft {
+            key: key.into(),
+            message: message.into(),
+            last_update: 1_000,
+            ..Default::default()
+        }
+    }
+
+    /// An app signed in to its own draft store, and the site it syncs with.
+    fn app_with_website_drafts() -> (App, Arc<RecordingApi>) {
+        let api = Arc::new(RecordingApi::default());
+        let mut app = test_app();
+        app.api = api.clone();
+        app.draft_owner = None;
+        app.select_draft_owner(7);
+        (app, api)
+    }
+
+    /// #180: a draft that came from the website and is no longer there was
+    /// posted or discarded there. Keeping it offered the text again, and one
+    /// Esc sent it back to the site.
+    #[tokio::test]
+    async fn a_website_draft_that_is_gone_from_the_site_is_dropped_here() {
+        use common::drafts::DraftKey;
+        let (mut app, api) = app_with_website_drafts();
+        *api.drafts_remote.lock().unwrap() = vec![
+            site_draft("thread-7", "seven"),
+            site_draft("thread-8", "eight"),
+        ];
+        app.sync_drafts();
+        settle_session_tasks(&mut app).await;
+        assert_eq!(app.drafts.len(), 2, "both were imported");
+
+        // Thread 8's is edited here before the site forgets both.
+        app.screens.push(screens::home_state(false));
+        app.resume_draft(DraftKey::ThreadReply(8));
+        if let Some(Screen::Compose(c)) = app.screens.last_mut() {
+            c.body = "eight, edited here".into();
+        }
+        app.pop_screen();
+        settle_session_tasks(&mut app).await;
+        api.drafts_remote.lock().unwrap().clear();
+        app.sync_drafts();
+        settle_session_tasks(&mut app).await;
+
+        assert!(!app.drafts.contains_key(&DraftKey::ThreadReply(7)));
+        assert_eq!(
+            app.drafts[&DraftKey::ThreadReply(8)].body,
+            "eight, edited here",
+            "words typed here are never dropped"
+        );
+        let owner = app.draft_owner.clone().unwrap();
+        let stored = app.draft_store.load(&owner);
+        assert!(
+            !stored.contains_key(&DraftKey::ThreadReply(7)),
+            "on disk too"
+        );
+        assert!(stored.contains_key(&DraftKey::ThreadReply(8)));
+    }
+
+    /// The limit of #180: the site lists at most 200 drafts, so a full list
+    /// says nothing about the ones that are not in it.
+    #[tokio::test]
+    async fn a_full_website_list_drops_nothing() {
+        let (mut app, api) = app_with_website_drafts();
+        *api.drafts_remote.lock().unwrap() = vec![site_draft("thread-7", "seven")];
+        app.sync_drafts();
+        settle_session_tasks(&mut app).await;
+        *api.drafts_remote.lock().unwrap() = (1000..1200)
+            .map(|i| site_draft(&format!("thread-{i}"), "other"))
+            .collect();
+        app.sync_drafts();
+        settle_session_tasks(&mut app).await;
+        assert!(
+            app.drafts
+                .contains_key(&common::drafts::DraftKey::ThreadReply(7))
+        );
+    }
+
+    /// #187: a sync that brings nothing new does not rewrite the store.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_draft_sync_without_changes_does_not_write() {
+        use std::os::unix::fs::MetadataExt;
+        let (mut app, api) = app_with_website_drafts();
+        *api.drafts_remote.lock().unwrap() = (0..20)
+            .map(|i| site_draft(&format!("thread-{i}"), "same as before"))
+            .collect();
+        app.sync_drafts();
+        settle_session_tasks(&mut app).await;
+        assert_eq!(app.drafts.len(), 20);
+        let inode = || std::fs::metadata(app.draft_store.path()).unwrap().ino();
+        let before = inode();
+        app.sync_drafts();
+        settle_session_tasks(&mut app).await;
+        assert_eq!(
+            std::fs::metadata(app.draft_store.path()).unwrap().ino(),
+            before,
+            "each write replaces the file"
+        );
+    }
+
+    /// #187: bringing the website's list in is file work, and the store may be
+    /// slow or held by another instance. The keyboard must not wait for it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_draft_sync_does_its_file_work_off_the_event_loop() {
+        use std::os::fd::AsRawFd;
+        let (mut app, _api) = app_with_website_drafts();
+        let lock = app
+            .draft_store
+            .path()
+            .with_extension("json.lock")
+            .to_path_buf();
+        let held = std::fs::File::open(&lock).unwrap();
+        // SAFETY: a plain flock on a descriptor this test owns.
+        assert_eq!(unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX) }, 0);
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(600));
+            drop(held);
+        });
+        let start = std::time::Instant::now();
+        app.handle_msg(Msg::DraftsLoaded {
+            epoch: app.draft_epoch,
+            drafts: vec![site_draft("thread-7", "seven")],
+        });
+        let blocked = start.elapsed();
+        settle_session_tasks(&mut app).await;
+        release.join().unwrap();
+        assert!(blocked < Duration::from_millis(300), "{blocked:?}");
+        assert_eq!(
+            app.drafts[&common::drafts::DraftKey::ThreadReply(7)].body,
+            "seven"
+        );
+    }
+
     /// A kind this build cannot map — a report draft, or one an add-on adds
     /// later — is skipped, never guessed at.
     #[tokio::test]
@@ -9141,6 +9335,7 @@ mod tests {
                 },
             ],
         );
+        settle_session_tasks(&mut app).await;
         assert_eq!(app.drafts.len(), 1);
         assert!(
             app.drafts
@@ -9322,6 +9517,7 @@ mod tests {
                 ..Default::default()
             }],
         );
+        settle_session_tasks(&mut app).await;
         assert!(
             !app.drafts.contains_key(&key),
             "a draft whose remote delete is owed must not resurrect from the site"
@@ -14261,6 +14457,7 @@ mod tests {
                 ..Default::default()
             }],
         );
+        settle_session_tasks(&mut restarted).await;
         assert_eq!(restarted.drafts[&key].body, "latest local words");
     }
 
@@ -14336,6 +14533,7 @@ mod tests {
                 ..Default::default()
             }],
         );
+        settle_session_tasks(&mut app).await;
         app.reply_to_thread(&Thread {
             thread_id: 7,
             title: "thread".into(),
@@ -14361,6 +14559,7 @@ mod tests {
                 ..Default::default()
             }],
         );
+        settle_session_tasks(&mut restarted).await;
         assert_eq!(restarted.drafts[&key].body, "v2 latest local words");
         assert_eq!(
             restarted.draft_store.load(&owner)[&key].body,
@@ -14433,6 +14632,7 @@ mod tests {
                 ..Default::default()
             }],
         );
+        settle_session_tasks(&mut app).await;
         assert!(!app.drafts.contains_key(&key));
     }
 

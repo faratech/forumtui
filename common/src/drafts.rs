@@ -11,7 +11,7 @@
 //! the user sees — a draft is a convenience, and failing to read one must not
 //! stop them writing a new post.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -148,6 +148,11 @@ pub struct Draft {
     pub edit_thread_title: Option<String>,
     #[serde(default)]
     pub edit_seed_body: Option<String>,
+    /// These words came from the website and have not been touched here. When
+    /// they are gone from the website too, there is nothing left to keep
+    /// (#180); words typed here never are.
+    #[serde(default)]
+    pub from_site: bool,
 }
 
 impl Draft {
@@ -241,6 +246,14 @@ impl StoredDrafts {
             .ok_or_else(|| Error::TokenStore("draft revision counter exhausted".into()))?;
         self.revisions.insert(key.as_key(), self.revision);
         Ok(self.revision)
+    }
+
+    /// The words in this slot are newer than a website list taken at
+    /// `observed`: still unsynced, or changed since.
+    fn is_ours(&self, key: DraftKey, observed: u64) -> bool {
+        let name = key.as_key();
+        self.operations.contains_key(&name)
+            || self.revisions.get(&name).is_some_and(|r| *r > observed)
     }
 
     fn require_owner(&self, owner: &Owner) -> Result<()> {
@@ -510,44 +523,105 @@ impl Store {
         }
     }
 
-    /// Import a website copy only if no local mutation superseded the list's
-    /// snapshot and no unsynced intent owns this slot. Remote imports never
+    /// Bring the website's list in, as one transaction that writes only when
+    /// something changed (#187). Returns what each slot it settled holds now.
+    ///
+    /// A listed draft is taken only if no local mutation superseded the
+    /// list's snapshot (`observed`) and no unsynced intent owns its slot;
+    /// otherwise the slot keeps, and reports, what is stored. Imports never
     /// create Save operations of their own.
-    pub fn merge_remote(
+    ///
+    /// `complete` says the list holds every draft the website has. Then a
+    /// draft that came from there and is not in it was posted or discarded
+    /// there, and goes here too (#180).
+    ///
+    /// `skip` names slots whose words are only in the caller's memory.
+    pub fn merge_site_list(
         &self,
         owner: &Owner,
-        key: DraftKey,
-        draft: &Draft,
+        listed: &[(DraftKey, Draft)],
+        complete: bool,
+        skip: &HashSet<DraftKey>,
         observed: u64,
-    ) -> Result<bool> {
+    ) -> Result<HashMap<DraftKey, Option<Draft>>> {
         self.ensure_parent()?;
         let _lock = crate::token::lock_store(&self.path)?;
         let mut stored = self.read_locked()?;
+        let mut changed = false;
         if stored.version == 0 {
             stored.version = 3;
             stored.owner = Some(owner.clone());
+            changed = true;
         }
         stored.require_owner(owner)?;
-        if stored.operations.contains_key(&key.as_key())
-            || stored
-                .revisions
-                .get(&key.as_key())
-                .is_some_and(|revision| *revision > observed)
-        {
-            return Ok(false);
+        let mut settled: Vec<(DraftKey, Option<&Draft>)> = Vec::new();
+        for (key, site) in listed {
+            if skip.contains(key) {
+                continue;
+            }
+            settled.push((*key, Some(site)));
+            if stored.is_ours(*key, observed) {
+                continue;
+            }
+            let name = key.as_key();
+            let had = stored.drafts.get(&name);
+            // The same words: the copy here knows more about them (its
+            // files' key, where they were typed), so it stays as it is.
+            if had.is_some_and(|had| {
+                had.title == site.title
+                    && had.body == site.body
+                    && (!had.from_site || had.saved_at == site.saved_at)
+                    && (had.attachment_key.is_some()
+                        || had.remote_attachments == site.remote_attachments)
+            }) {
+                continue;
+            }
+            let draft = Draft {
+                attachment_key: had.and_then(|had| had.attachment_key.clone()),
+                label: had.map(|had| had.label.clone()).unwrap_or_default(),
+                from_site: true,
+                ..site.clone()
+            };
+            let had = had.is_some();
+            if !draft.is_empty() && !draft.too_big_to_persist() {
+                stored.next_revision(*key)?;
+                stored.drafts.insert(name, draft);
+                changed = true;
+            } else if had {
+                stored.next_revision(*key)?;
+                stored.drafts.remove(&name);
+                changed = true;
+            }
         }
-        stored.next_revision(key)?;
-        if !draft.is_empty() && !draft.too_big_to_persist() {
-            stored.drafts.insert(key.as_key(), draft.clone());
-        } else {
-            stored.drafts.remove(&key.as_key());
+        if complete {
+            let gone: Vec<DraftKey> = stored
+                .drafts
+                .iter()
+                .filter(|(_, draft)| draft.from_site)
+                .filter_map(|(name, _)| DraftKey::from_key(name))
+                .filter(|key| !skip.contains(key) && !stored.is_ours(*key, observed))
+                .filter(|key| !listed.iter().any(|(listed, _)| listed == key))
+                .collect();
+            for key in gone {
+                stored.next_revision(key)?;
+                stored.drafts.remove(&key.as_key());
+                settled.push((key, None));
+                changed = true;
+            }
         }
-        // A remote list must not evict unsynced local words merely because
-        // its unrelated drafts carry newer server timestamps.
-        stored.trim_drafts(&[]);
-        let accepted = stored.drafts.contains_key(&key.as_key()) || draft.too_big_to_persist();
-        self.write_locked(&stored)?;
-        Ok(accepted)
+        if changed {
+            stored.trim_drafts(&[]);
+            self.write_locked(&stored)?;
+        }
+        Ok(settled
+            .into_iter()
+            .map(|(key, site)| {
+                let kept = stored.drafts.get(&key.as_key()).cloned();
+                // Too big for the file, but good for this session.
+                let big = || site.filter(|d| d.too_big_to_persist()).cloned();
+                (key, kept.or_else(big))
+            })
+            .collect())
     }
 
     /// Nonblocking kernel lock; callers run the filesystem attempt off the
@@ -644,6 +718,20 @@ mod tests {
         assert!(reopened.snapshot(&other).is_err());
     }
 
+    /// Whether the store took this one website draft.
+    fn take(store: &Store, key: DraftKey, site: Draft, observed: u64) -> bool {
+        let slots = store
+            .merge_site_list(
+                &owner(),
+                &[(key, site.clone())],
+                false,
+                &HashSet::new(),
+                observed,
+            )
+            .unwrap();
+        slots[&key].as_ref().is_some_and(|d| d.body == site.body)
+    }
+
     fn draft(body: &str, saved_at: i64) -> Draft {
         Draft {
             title: String::new(),
@@ -655,6 +743,7 @@ mod tests {
             edit_thread_id: None,
             edit_thread_title: None,
             edit_seed_body: None,
+            from_site: false,
         }
     }
 
@@ -674,6 +763,7 @@ mod tests {
                 edit_thread_id: None,
                 edit_thread_title: None,
                 edit_seed_body: None,
+                from_site: false,
             },
         );
         store
@@ -1097,15 +1187,9 @@ mod tests {
         let saved = b
             .apply(&owner(), &[(key, Some(draft("latest local", 2)))])
             .unwrap()[&key];
-        assert!(
-            !a.merge_remote(&owner(), key, &draft("stale remote", 1), observed)
-                .unwrap()
-        );
+        assert!(!take(&a, key, draft("stale remote", 1), observed));
         b.settle(&owner(), key, saved).unwrap();
-        assert!(
-            !a.merge_remote(&owner(), key, &draft("stale remote", 1), observed)
-                .unwrap()
-        );
+        assert!(!take(&a, key, draft("stale remote", 1), observed));
         assert_eq!(a.load(&owner())[&key].body, "latest local");
     }
 
@@ -1119,11 +1203,7 @@ mod tests {
         assert!(!path.parent().unwrap().exists());
         let store = Store::with_path(path);
         let key = DraftKey::ThreadReply(7);
-        assert!(
-            store
-                .merge_remote(&owner(), key, &draft("typed in the browser", 1), 0)
-                .unwrap()
-        );
+        assert!(take(&store, key, draft("typed in the browser", 1), 0));
         assert_eq!(store.load(&owner())[&key].body, "typed in the browser");
         assert!(store.snapshot(&owner()).unwrap().operations.is_empty());
     }
