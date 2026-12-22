@@ -504,21 +504,7 @@ impl App {
                     self.begin_login();
                 }
             }
-            Action::PasteClipboard => {
-                let mut text = self.clipboard.clone();
-                if text.is_empty()
-                    && let Some(sys) = common::osc::read_from_system_clipboard()
-                {
-                    text = sys;
-                }
-                if text.is_empty() {
-                    self.set_status(
-                        "Nothing copied yet — drag, double-click, or use system clipboard.",
-                    );
-                    return;
-                }
-                self.handle_paste(text);
-            }
+            Action::PasteClipboard => self.paste_from_clipboard(),
             Action::OscCopy(value) => {
                 self.copy_text(&value);
                 self.set_status("Copied to your clipboard (OSC 52 + system clipboard).");

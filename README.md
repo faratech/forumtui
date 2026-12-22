@@ -149,7 +149,7 @@ All bindings below are taken from the input handlers and per-screen hint bars in
 | `q` | Quit (on pushed screens: back one level) |
 | `Ctrl+L` | Sign out |
 | `Ctrl+C` | Copy the current selection |
-| `Ctrl+Y` | Paste (OSC 52 — works in tmux and over SSH) |
+| `Ctrl+Y` | Paste the system clipboard; over SSH, what you last copied in the client |
 | `r` | Retry, when a failed load offers it |
 
 ### Movement

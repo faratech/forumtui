@@ -140,6 +140,10 @@ impl App {
             })
             .await;
         }
+        // A copy right before leaving still has to reach the clipboard.
+        if let Some(work) = self.clipboard_work.last.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(2), work).await;
+        }
         // Last, because anything above may have started one: the server
         // rotates the grant on a refresh, so leaving before the new one is
         // saved signs the reader out (#167).

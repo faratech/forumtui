@@ -483,6 +483,7 @@ impl App {
                     }
                 }
             }
+            Msg::ClipboardRead(text) => self.handle_clipboard_read(text),
             Msg::ForumLoaded {
                 node_id,
                 page,

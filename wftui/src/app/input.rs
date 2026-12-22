@@ -7,6 +7,10 @@ use super::*;
 
 impl App {
     pub(super) fn handle_key(&mut self, k: KeyEvent) {
+        if self.clipboard_work.pasting {
+            self.clipboard_work.held_keys.push_back(k);
+            return;
+        }
         if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('l') {
             // The sign-in screen is a gate, not a session to end (issue
             // #570): with no session already, Ctrl+L on the Login screen
@@ -192,8 +196,60 @@ impl App {
     /// Copy text via OSC 52 (remote terminal), local system clipboard tools, and in-app clipboard.
     pub fn copy_text(&mut self, text: &str) {
         emit_raw(&common::osc::set_clipboard(text));
-        common::osc::copy_to_system_clipboard(text);
         self.clipboard = text.to_string();
+        let write = self.system_clipboard.write;
+        let text = text.to_string();
+        self.after_clipboard_work(async move {
+            let _ = tokio::task::spawn_blocking(move || write(&text)).await;
+        });
+    }
+
+    /// `^Y`. In a local session that is what was copied last, in any program
+    /// (#215). Over SSH the programs here reach the server's clipboard, so
+    /// the client's own copy goes first.
+    pub(super) fn paste_from_clipboard(&mut self) {
+        if self.system_clipboard.remote && !self.clipboard.is_empty() {
+            self.handle_paste(self.clipboard.clone());
+            return;
+        }
+        self.clipboard_work.pasting = true;
+        self.set_hint("Reading the clipboard…");
+        let read = self.system_clipboard.read;
+        let tx = self.tx.clone();
+        self.after_clipboard_work(async move {
+            let text = tokio::task::spawn_blocking(read).await.ok().flatten();
+            tx.send(Msg::ClipboardRead(text)).ok();
+        });
+    }
+
+    /// The answer to `paste_from_clipboard`, and the keys typed since.
+    pub(super) fn handle_clipboard_read(&mut self, text: Option<String>) {
+        self.clipboard_work.pasting = false;
+        let text = text
+            .filter(|text| !text.is_empty())
+            .unwrap_or_else(|| self.clipboard.clone());
+        if text.is_empty() {
+            self.set_status("Nothing copied yet — drag, double-click, or use system clipboard.");
+        } else {
+            self.clear_status();
+            self.handle_paste(text);
+        }
+        // One of them may be another `^Y`: the rest then waits for that.
+        while !self.clipboard_work.pasting
+            && let Some(k) = self.clipboard_work.held_keys.pop_front()
+        {
+            self.handle_key(k);
+        }
+    }
+
+    fn after_clipboard_work(&mut self, job: impl Future<Output = ()> + Send + 'static) {
+        let before = self.clipboard_work.last.take();
+        self.clipboard_work.last = Some(tokio::spawn(async move {
+            if let Some(before) = before {
+                let _ = before.await;
+            }
+            job.await;
+        }));
     }
 
     // ---- login orchestration ----

@@ -4,6 +4,9 @@
 //! terminal/clipboard — exactly what a remote TUI needs. Emit these bytes
 //! through `App::emit_raw` between frames, never inside ratatui spans.
 
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
 use base64ct::{Base64, Encoding};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -184,128 +187,112 @@ pub fn deliver_in_mux(seq: &str, mux: Multiplexer) -> String {
     }
 }
 
-/// Copy text to system clipboard (Wayland wl-copy, X11 xclip/xsel, macOS pbcopy, tmux buffer).
+/// How long one clipboard program may take. They answer in milliseconds; with
+/// a stale X display they never do (#219). PowerShell needs a second or two
+/// just to start.
+const TOOL_LIMIT: Duration = Duration::from_secs(if cfg!(windows) { 5 } else { 1 });
+
+/// Run a clipboard program: `input` goes to its stdin, or its stdout comes
+/// back. `None` when it is missing, fails, or is still running at `limit`,
+/// where it is killed.
+fn run_tool(command: &mut Command, input: Option<&str>, limit: Duration) -> Option<Vec<u8>> {
+    use std::io::{Read, Write};
+    let deadline = Instant::now() + limit;
+    let (stdin, stdout) = match input {
+        Some(_) => (Stdio::piped(), Stdio::null()),
+        None => (Stdio::null(), Stdio::piped()),
+    };
+    let mut child = command
+        .stdin(stdin)
+        .stdout(stdout)
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    // A program that hangs never empties or closes its pipe, so the pipe has
+    // a thread of its own. Killing the program ends that too.
+    let (tx, answer) = std::sync::mpsc::channel();
+    if let (Some(mut stdin), Some(text)) = (child.stdin.take(), input) {
+        let text = text.to_owned();
+        std::thread::spawn(move || stdin.write_all(text.as_bytes()));
+        tx.send(Vec::new()).ok();
+    } else if let Some(mut stdout) = child.stdout.take() {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            if stdout.read_to_end(&mut bytes).is_ok() {
+                tx.send(bytes).ok();
+            }
+        });
+    }
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    if !status.success() {
+        return None;
+    }
+    answer
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .ok()
+}
+
+/// Copy text to system clipboard (Wayland wl-copy, X11 xclip/xsel, macOS
+/// pbcopy, tmux buffer). Waits for the programs, each up to `TOOL_LIMIT`:
+/// not for the event loop.
 pub fn copy_to_system_clipboard(value: &str) {
-    if detect_multiplexer() == Multiplexer::Tmux
-        && let Ok(mut c) = std::process::Command::new("tmux")
-            .args(["load-buffer", "-w", "-"])
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-    {
-        if let Some(mut stdin) = c.stdin.take() {
-            use std::io::Write;
-            let _ = stdin.write_all(value.as_bytes());
-        }
-        let _ = c.wait();
+    let copy = |program: &str, args: &[&str]| {
+        run_tool(Command::new(program).args(args), Some(value), TOOL_LIMIT).is_some()
+    };
+    if detect_multiplexer() == Multiplexer::Tmux {
+        copy("tmux", &["load-buffer", "-w", "-"]);
     }
-
-    #[cfg(target_os = "macos")]
-    {
-        if let Ok(mut c) = std::process::Command::new("pbcopy")
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-        {
-            if let Some(mut stdin) = c.stdin.take() {
-                use std::io::Write;
-                let _ = stdin.write_all(value.as_bytes());
-            }
-            let _ = c.wait();
-        }
+    if cfg!(target_os = "macos") {
+        copy("pbcopy", &[]);
     }
-
-    #[cfg(target_os = "linux")]
-    {
-        if std::env::var_os("WAYLAND_DISPLAY").is_some()
-            && let Ok(mut c) = std::process::Command::new("wl-copy")
-                .stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-        {
-            if let Some(mut stdin) = c.stdin.take() {
-                use std::io::Write;
-                let _ = stdin.write_all(value.as_bytes());
-            }
-            let _ = c.wait();
+    if cfg!(target_os = "linux") {
+        if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            copy("wl-copy", &[]);
         }
-        if std::env::var_os("DISPLAY").is_some() {
-            let tools = [
-                ("xclip", vec!["-selection", "clipboard"]),
-                ("xsel", vec!["--clipboard", "--input"]),
-            ];
-            for (cmd, args) in tools {
-                if let Ok(mut c) = std::process::Command::new(cmd)
-                    .args(&args)
-                    .stdin(std::process::Stdio::piped())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .spawn()
-                {
-                    if let Some(mut stdin) = c.stdin.take() {
-                        use std::io::Write;
-                        let _ = stdin.write_all(value.as_bytes());
-                    }
-                    // `Child::wait` returns Ok even for a non-zero exit, so
-                    // `is_ok()` here let a present-but-failing xclip (no X,
-                    // wayland-only session) stop the loop before xsel was
-                    // tried (#648) — only actual success may.
-                    if c.wait().map(|s| s.success()).unwrap_or(false) {
-                        break;
-                    }
-                }
-            }
+        // A present but failing xclip (no X, a Wayland-only session) must not
+        // keep xsel from being tried (#648).
+        if std::env::var_os("DISPLAY").is_some() && !copy("xclip", &["-selection", "clipboard"]) {
+            copy("xsel", &["--clipboard", "--input"]);
         }
     }
 }
 
-/// Read text from system clipboard if available.
+/// Read text from system clipboard if available. Waits for the programs, each
+/// up to `TOOL_LIMIT`: not for the event loop.
 pub fn read_from_system_clipboard() -> Option<String> {
-    #[cfg(target_os = "macos")]
-    {
-        if let Ok(output) = std::process::Command::new("pbpaste").output()
-            && output.status.success()
-            && let Ok(text) = String::from_utf8(output.stdout)
-            && !text.is_empty()
-        {
-            return Some(text);
-        }
+    let read = |program: &str, args: &[&str]| {
+        let bytes = run_tool(Command::new(program).args(args), None, TOOL_LIMIT)?;
+        String::from_utf8(bytes)
+            .ok()
+            .filter(|text| !text.is_empty())
+    };
+    let mut text = None;
+    if cfg!(target_os = "macos") {
+        text = read("pbpaste", &[]);
     }
-
-    #[cfg(target_os = "linux")]
-    {
-        if std::env::var_os("WAYLAND_DISPLAY").is_some()
-            && let Ok(output) = std::process::Command::new("wl-paste")
-                .arg("--no-newline")
-                .output()
-            && output.status.success()
-            && let Ok(text) = String::from_utf8(output.stdout)
-            && !text.is_empty()
-        {
-            return Some(text);
+    if cfg!(target_os = "linux") {
+        if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            text = read("wl-paste", &["--no-newline"]);
         }
         if std::env::var_os("DISPLAY").is_some() {
-            let tools = [
-                ("xclip", vec!["-selection", "clipboard", "-o"]),
-                ("xsel", vec!["--clipboard", "--output"]),
-            ];
-            for (cmd, args) in tools {
-                if let Ok(output) = std::process::Command::new(cmd).args(&args).output()
-                    && output.status.success()
-                    && let Ok(text) = String::from_utf8(output.stdout)
-                    && !text.is_empty()
-                {
-                    return Some(text);
-                }
-            }
+            text = text
+                .or_else(|| read("xclip", &["-selection", "clipboard", "-o"]))
+                .or_else(|| read("xsel", &["--clipboard", "--output"]));
         }
     }
-
-    #[cfg(target_os = "windows")]
-    {
+    if cfg!(windows) {
         // The read half of the paste key on Windows (#38): without this
         // branch the function was structurally dead and Ctrl+Y/v could
         // never see text copied in another application. PowerShell prints
@@ -313,41 +300,25 @@ pub fn read_from_system_clipboard() -> Option<String> {
         // force UTF-8; stdin is nulled (hard rule 2) so the child can never
         // eat the reader's keystrokes. Get-Clipboard appends one newline,
         // which is stripped for parity with wl-paste's --no-newline.
-        let output = std::process::Command::new("powershell")
-            .args([
+        text = read(
+            "powershell",
+            &[
                 "-NoProfile",
                 "-Command",
                 "[Console]::OutputEncoding=[Text.Encoding]::UTF8; Get-Clipboard",
-            ])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .output();
-        if let Ok(output) = output
-            && output.status.success()
-            && let Ok(text) = String::from_utf8(output.stdout)
-        {
+            ],
+        )
+        .map(|text| {
             let text = text.strip_suffix('\n').unwrap_or(&text);
             let text = text.strip_suffix('\r').unwrap_or(text);
-            let text = text.replace("\r\n", "\n");
-            if !text.is_empty() {
-                return Some(text);
-            }
-        }
+            text.replace("\r\n", "\n")
+        })
+        .filter(|text| !text.is_empty());
     }
-
-    if detect_multiplexer() == Multiplexer::Tmux
-        && let Ok(output) = std::process::Command::new("tmux")
-            .args(["save-buffer", "-"])
-            .output()
-        && output.status.success()
-        && let Ok(text) = String::from_utf8(output.stdout)
-        && !text.is_empty()
-    {
-        return Some(text);
+    if detect_multiplexer() == Multiplexer::Tmux {
+        text = text.or_else(|| read("tmux", &["save-buffer", "-"]));
     }
-
-    None
+    text
 }
 
 #[cfg(test)]
@@ -548,6 +519,45 @@ mod tests {
             cleared < popped,
             "a terminal without a title stack must not keep ours: {back:?}"
         );
+    }
+
+    /// #219: a clipboard program that hangs (a stale X display) is stopped at
+    /// the limit, whichever way the text goes.
+    #[cfg(unix)]
+    #[test]
+    fn a_clipboard_program_that_hangs_is_stopped_at_the_limit() {
+        let limit = Duration::from_millis(200);
+        // The first ignores its input, so a full pipe blocks the writer too.
+        let big = "x".repeat(1 << 20);
+        for input in [None, Some("text"), Some(big.as_str())] {
+            let at = Instant::now();
+            let mut sleep = std::process::Command::new("sleep");
+            assert_eq!(run_tool(sleep.arg("8"), input, limit), None);
+            assert!(
+                at.elapsed() < Duration::from_secs(4),
+                "waited {:?}",
+                at.elapsed()
+            );
+        }
+    }
+
+    /// The program's answer comes back whole, however long it is, and a
+    /// program that fails or does not exist is no answer.
+    #[cfg(unix)]
+    #[test]
+    fn a_clipboard_program_that_answers_is_read_to_the_end() {
+        let limit = std::time::Duration::from_secs(20);
+        let sh = |script: &str, input: Option<&str>| {
+            let mut c = std::process::Command::new("sh");
+            run_tool(c.args(["-c", script]), input, limit)
+        };
+        let big = sh("head -c 300000 /dev/zero | tr '\\0' a", None).expect("an answer");
+        assert_eq!(big.len(), 300_000);
+        assert_eq!(sh("cat >/dev/null", Some("text")), Some(Vec::new()));
+        assert_eq!(sh("echo partial; exit 1", None), None);
+        assert_eq!(sh("cat >/dev/null; exit 1", Some("text")), None);
+        let mut missing = std::process::Command::new("wftui-no-such-program");
+        assert_eq!(run_tool(&mut missing, None, limit), None);
     }
 
     #[test]

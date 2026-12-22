@@ -299,6 +299,8 @@ impl std::fmt::Display for TaskError {
 type TaskResult<T> = Result<T, TaskError>;
 
 pub enum Msg {
+    /// The system clipboard's text, for the `^Y` that is waiting for it.
+    ClipboardRead(Option<String>),
     /// A result produced by work tied to one authenticated session. The app
     /// unwraps this at the message boundary only when the generation is still
     /// current; queued results from a session that ended are discarded before
@@ -749,6 +751,8 @@ pub struct App {
     /// In-app clipboard: last copied selection, pasteable with Ctrl+Y in the
     /// composer — works even when the terminal declines OSC 52.
     clipboard: String,
+    system_clipboard: SystemClipboard,
+    clipboard_work: ClipboardWork,
     last_click_instant: Option<std::time::Instant>,
     last_click_pos: (u16, u16),
     click_count: u8,
@@ -891,6 +895,30 @@ pub struct App {
             std::collections::HashMap<common::drafts::DraftKey, common::drafts::RelayOperation>,
         >,
     >,
+}
+
+/// The system clipboard, and whose it is. Function pointers for the reason
+/// `browser_opener` is one: a test must never read or write the developer's.
+#[derive(Clone, Copy)]
+struct SystemClipboard {
+    /// Over SSH the programs here reach the server's clipboard, not that of
+    /// the person typing.
+    remote: bool,
+    read: fn() -> Option<String>,
+    write: fn(&str),
+}
+
+/// What the programs behind `SystemClipboard` are doing. They can take as
+/// long as they like, so they run off the event loop (#219).
+#[derive(Default)]
+struct ClipboardWork {
+    /// The last job. Each waits for the one before it, so two quick copies
+    /// end with the second and a paste sees the copy before it.
+    last: Option<tokio::task::JoinHandle<()>>,
+    /// A `^Y` is waiting for its text. Keys typed meanwhile wait behind it:
+    /// a `^S` right after it must not send the post without the text.
+    pasting: bool,
+    held_keys: std::collections::VecDeque<KeyEvent>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1129,6 +1157,12 @@ pub async fn run(
         screen_rows: Vec::new(),
         screen_cols: Vec::new(),
         clipboard: String::new(),
+        system_clipboard: SystemClipboard {
+            remote: common::osc::is_remote_session(),
+            read: common::osc::read_from_system_clipboard,
+            write: common::osc::copy_to_system_clipboard,
+        },
+        clipboard_work: ClipboardWork::default(),
         last_click_instant: None,
         last_click_pos: (0, 0),
         click_count: 0,
@@ -10266,6 +10300,12 @@ mod tests {
             screen_rows: Vec::new(),
             screen_cols: Vec::new(),
             clipboard: String::new(),
+            system_clipboard: SystemClipboard {
+                remote: true,
+                read: || None,
+                write: |_| {},
+            },
+            clipboard_work: ClipboardWork::default(),
             last_click_instant: None,
             last_click_pos: (0, 0),
             click_count: 0,
@@ -10470,8 +10510,8 @@ mod tests {
     /// authenticated screen over Login (it must instead let `on_key` handle
     /// `c` as "copy link"), and Esc must not pop the gate onto a
     /// session-less Home.
-    #[test]
-    fn sign_in_screen_blocks_global_nav_and_esc_while_logged_out() {
+    #[tokio::test]
+    async fn sign_in_screen_blocks_global_nav_and_esc_while_logged_out() {
         let mut app = test_app();
         app.screens.push(screens::login_state());
         if let Some(Screen::Login(ls)) = app.screens.last_mut() {
@@ -12332,8 +12372,8 @@ mod tests {
 
     /// #710: clicking a play row plays THAT video. Measured on a drawn
     /// frame, so the hit box and the row can never disagree.
-    #[test]
-    fn clicking_a_play_row_plays_that_video() {
+    #[tokio::test]
+    async fn clicking_a_play_row_plays_that_video() {
         let mut app = home_app();
         app.screens
             .push(Screen::ThreadView(screens::ThreadViewState {
@@ -16798,6 +16838,128 @@ mod tests {
             matches!(app.screens.last(), Some(Screen::ThreadView(v)) if !v.link_popup),
             "a click off the link popup closes it"
         );
+    }
+
+    /// A composer, and `internal` as the last text copied in the client.
+    fn paste_app(remote: bool, read: fn() -> Option<String>, internal: &str) -> App {
+        let mut app = test_app();
+        app.system_clipboard.remote = remote;
+        app.system_clipboard.read = read;
+        app.clipboard = internal.into();
+        app.screens.push(Screen::Compose(screens::ComposeState {
+            target: Some(ComposeTarget::ThreadReply {
+                thread_id: 9,
+                thread_title: "A thread".into(),
+            }),
+            ..Default::default()
+        }));
+        app
+    }
+
+    fn compose_body(app: &App) -> &str {
+        match app.screens.last() {
+            Some(Screen::Compose(c)) => &c.body,
+            _ => panic!("composer"),
+        }
+    }
+
+    /// Handle what the background work has sent back.
+    async fn take_messages(app: &mut App, wait: Duration) {
+        while let Ok(Some(msg)) = tokio::time::timeout(wait, app.rx.recv()).await {
+            app.handle_msg(msg);
+        }
+    }
+
+    /// #215: `^Y` in a local session pastes what was copied last anywhere,
+    /// not what was copied last in the client. Over SSH the programs here
+    /// reach the server's clipboard, so the client's own text goes first.
+    #[tokio::test]
+    async fn paste_prefers_the_system_clipboard_in_a_local_session() {
+        let ctrl_y = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL);
+        let system: fn() -> Option<String> = || Some("system".into());
+        let nothing: fn() -> Option<String> = || None;
+        for (remote, read, internal, want) in [
+            (false, system, "internal", "system"),
+            (false, nothing, "internal", "internal"),
+            (true, system, "internal", "internal"),
+            (true, system, "", "system"),
+        ] {
+            let mut app = paste_app(remote, read, internal);
+            app.handle_key(ctrl_y);
+            take_messages(&mut app, Duration::from_millis(300)).await;
+            assert_eq!(compose_body(&app), want, "remote {remote}, {internal:?}");
+        }
+        let mut app = paste_app(false, nothing, "");
+        app.handle_key(ctrl_y);
+        take_messages(&mut app, Duration::from_millis(300)).await;
+        assert!(
+            app.status.starts_with("Nothing copied yet"),
+            "{}",
+            app.status
+        );
+    }
+
+    /// #219: a clipboard program that takes its time does not stop the app,
+    /// and keys typed meanwhile keep their order: a `^S` right after `^Y`
+    /// must not send the post without the pasted text.
+    #[tokio::test]
+    async fn a_slow_clipboard_does_not_hold_up_the_app_or_reorder_keys() {
+        let mut app = paste_app(
+            false,
+            || {
+                std::thread::sleep(Duration::from_millis(600));
+                Some("pasted ".into())
+            },
+            "",
+        );
+        let at = std::time::Instant::now();
+        app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL));
+        for c in ['a', 'b'] {
+            app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        assert!(
+            at.elapsed() < Duration::from_millis(300),
+            "the paste held the app for {:?}",
+            at.elapsed()
+        );
+        take_messages(&mut app, Duration::from_millis(1500)).await;
+        assert_eq!(compose_body(&app), "pasted ab");
+
+        // Copying does not wait for the program either.
+        app.system_clipboard.write = |_| std::thread::sleep(Duration::from_millis(600));
+        let at = std::time::Instant::now();
+        app.copy_text("copied");
+        assert!(
+            at.elapsed() < Duration::from_millis(300),
+            "the copy held the app for {:?}",
+            at.elapsed()
+        );
+        assert_eq!(app.clipboard, "copied");
+    }
+
+    /// #219: with the work off the loop, two quick copies must still end with
+    /// the second one, a paste must see the copy before it, and leaving right
+    /// after a copy must not lose it.
+    #[tokio::test]
+    async fn clipboard_work_keeps_its_order_and_is_finished_before_leaving() {
+        static HELD: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+        let mut app = paste_app(false, || Some(HELD.lock().unwrap().clone()), "");
+        app.system_clipboard.write = |text| {
+            // The first is the slow one.
+            if text == "first" {
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            *HELD.lock().unwrap() = text.into();
+        };
+        app.copy_text("first");
+        app.copy_text("second");
+        app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL));
+        take_messages(&mut app, Duration::from_millis(1000)).await;
+        assert_eq!(compose_body(&app), "second");
+
+        app.copy_text("first");
+        app.shutdown().await;
+        assert_eq!(*HELD.lock().unwrap(), "first", "lost on the way out");
     }
 
     /// The whole click-vs-drag rule: press and release in one cell is a
