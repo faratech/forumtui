@@ -266,7 +266,6 @@ impl App {
             Action::UploadAttachment { path, context } => {
                 let api = self.client.clone();
                 let tx = self.tx.clone();
-                let key = self.compose_attachment_key();
                 let generation = self.session_generation;
                 let Some(composer) = self.screens.iter().rev().find_map(|screen| match screen {
                     Screen::Compose(c) => c.target.as_ref().map(|target| target.draft_key()),
@@ -274,6 +273,9 @@ impl App {
                 }) else {
                     return;
                 };
+                // This composer's own key: another one further down the
+                // stack must not donate its files (#179).
+                let key = self.compose_attachment_key_for(composer);
                 if let Some(Screen::Compose(c)) = self.screens.last_mut() {
                     c.uploading = true;
                     c.error = None;
@@ -575,17 +577,9 @@ impl App {
             .map_err(|e| TaskError::of(&e))
     }
 
-    /// The attachment key of the composer on top, if it uploaded anything
-    /// (#709). Actions that carry a target identity should use
-    /// `compose_attachment_key_for` so a buried composer can never donate its
-    /// files to another write.
-    pub(super) fn compose_attachment_key(&self) -> Option<String> {
-        self.screens.iter().rev().find_map(|s| match s {
-            Screen::Compose(c) => c.attachment_key.clone(),
-            _ => None,
-        })
-    }
-
+    /// The attachment key of the composer that writes to `key`, if it
+    /// uploaded anything (#709). By target, so that a buried composer can
+    /// never donate its files to another write.
     pub(super) fn compose_attachment_key_for(
         &self,
         key: common::drafts::DraftKey,

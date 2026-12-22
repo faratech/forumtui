@@ -9050,6 +9050,77 @@ mod tests {
         assert!(app.status.contains("no longer"), "{}", app.status);
     }
 
+    /// #179: the files of the composer underneath are not this one's.
+    #[tokio::test]
+    async fn an_upload_uses_the_key_of_the_composer_it_was_started_in() {
+        use wiremock::matchers::path;
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(path("/api/attachments/new-key"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"key": "fresh"})),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(path("/api/attachments/"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"attachment": {"attachment_id": 3, "filename": "a.txt"}}),
+            ))
+            .mount(&server)
+            .await;
+        let tokens = scratch_config_dir().join("token-upload-key.json");
+        let _ = std::fs::remove_file(&tokens);
+        let client = Arc::new(
+            WfApiClient::with_store(
+                common::token::Store::with_path(tokens),
+                server.uri(),
+                "test-client",
+            )
+            .expect("client"),
+        );
+        client
+            .set_tokens(common::token::TokenSet {
+                origin: String::new(),
+                client_id: String::new(),
+                access_token: "a".into(),
+                refresh_token: "r".into(),
+                expires_at: time::OffsetDateTime::now_utc().unix_timestamp() + 3600,
+                scope: "test".into(),
+            })
+            .await
+            .unwrap();
+        let file = scratch_config_dir().join("upload-key.txt");
+        std::fs::write(&file, b"hello").unwrap();
+
+        let mut app = test_app();
+        app.client = client;
+        app.screens.push(screens::home_state(false));
+        app.reply_to_thread(&Thread {
+            thread_id: 7,
+            ..Default::default()
+        });
+        if let Some(Screen::Compose(c)) = app.screens.last_mut() {
+            c.attachment_key = Some("the-reply-below".into());
+        }
+        app.execute_action(Action::StartNewThread(12));
+        app.execute_action(Action::UploadAttachment {
+            path: file.display().to_string(),
+            context: screens::AttachContext::Node(12),
+        });
+        let msg = tokio::time::timeout(Duration::from_secs(5), app.rx.recv())
+            .await
+            .expect("an answer")
+            .expect("open channel");
+        app.handle_msg(msg);
+        match app.screens.last() {
+            Some(Screen::Compose(c)) => {
+                assert_eq!(c.error, None);
+                assert_eq!(c.attachment_key.as_deref(), Some("fresh"));
+            }
+            _ => panic!("expected a composer"),
+        }
+    }
+
     /// A kind this build cannot map — a report draft, or one an add-on adds
     /// later — is skipped, never guessed at.
     #[tokio::test]
