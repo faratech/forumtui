@@ -1011,6 +1011,9 @@ pub fn media_list_key(s: &mut super::MediaListState, key: KeyEvent) -> Action {
                 s.category_title = title;
                 s.focus = super::MediaPane::Items;
                 s.loading = true;
+                // The old category's items are not in this one (#206).
+                s.items.clear();
+                (s.page, s.last_page, s.total) = (0, 0, 0);
                 s.sel = 0;
                 s.scroll = 0;
                 Action::LoadMedia {
@@ -1915,6 +1918,26 @@ mod tests {
             )
         });
         assert!(found, "the [1] url row must be clickable");
+    }
+
+    /// #206: the old category's items stayed under the new title, and could
+    /// be opened.
+    #[test]
+    fn a_new_category_does_not_show_the_old_items() {
+        let mut s = gallery();
+        assert!(!s.items.is_empty() && !s.categories.is_empty());
+        s.focus = MediaPane::Categories;
+        s.cat_sel = 1;
+        let act = media_list_key(&mut s, KeyEvent::from(KeyCode::Enter));
+        assert!(matches!(
+            act,
+            Action::LoadMedia {
+                category: Some(_),
+                page: 1
+            }
+        ));
+        assert!(s.items.is_empty());
+        assert_eq!((s.page, s.last_page, s.total), (0, 0, 0));
     }
 
     /// Paging is bounded by `last_page` and refuses out loud while a fetch
