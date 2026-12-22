@@ -1529,7 +1529,6 @@ pub fn render_new_conversation(
     f.render_widget(
         Paragraph::new(crate::editor::window_lines(
             &s.wrap,
-            &[],
             s.body_scroll,
             body_area.height,
             theme.base(),

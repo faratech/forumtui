@@ -953,34 +953,25 @@ pub fn visible_window<T: Clone>(lines: &[T], scroll: usize, height: u16) -> Vec<
     lines[start..end].to_vec()
 }
 
-/// The `Line`s a viewport shows of a cached body: the visible rows of the
-/// wrap, then whatever trailing lines the screen appends (an error, a
-/// "Sending…" note). Only the window is materialised — building a `Line`
-/// per row cost a `String` per row of the whole draft, every frame (#678).
+/// The `Line`s a viewport shows of a cached body. Only the window is
+/// materialised — building a `Line` per row cost a `String` per row of the
+/// whole draft, every frame (#678).
 pub fn window_lines(
     wrap: &WrapCache,
-    tail: &[ratatui::text::Line<'static>],
     scroll: usize,
     height: u16,
     style: ratatui::style::Style,
 ) -> Vec<ratatui::text::Line<'static>> {
     use ratatui::text::{Line, Span};
     let rows = wrap.row_count();
-    let total = rows + tail.len();
-    let start = scroll.min(total);
-    let end = start.saturating_add(height as usize).min(total);
+    let start = scroll.min(rows);
+    let end = start.saturating_add(height as usize).min(rows);
     let chars = wrap.chars();
     (start..end)
-        .map(|i| {
-            if i < rows {
-                let r = wrap.row(i).unwrap_or(VisualRow { start: 0, end: 0 });
-                Line::from(Span::styled(
-                    chars[r.start..r.end].iter().collect::<String>(),
-                    style,
-                ))
-            } else {
-                tail[i - rows].clone()
-            }
+        .filter_map(|i| wrap.row(i))
+        .map(|r| {
+            let row: String = chars[r.start..r.end].iter().collect();
+            Line::from(Span::styled(row, style))
         })
         .collect()
 }

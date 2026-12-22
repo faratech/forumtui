@@ -1235,6 +1235,22 @@ fn caps_line(theme: &Theme, chars: usize, width: u16, title_focused: bool) -> Li
     Line::from(spans)
 }
 
+/// What the composer has to say about its last send, if anything. Drawn on a
+/// row of its own: appended to the text, it scrolled out of sight with any
+/// draft that filled the pane (#177).
+fn compose_note(s: &super::ComposeState, theme: &Theme, width: u16) -> Option<Line<'static>> {
+    let (text, style) = if s.busy {
+        ("Sending\u{2026}".to_string(), theme.dim())
+    } else {
+        let err = s.error.as_ref()?;
+        (format!("Error: {err}"), Style::new().fg(theme.error))
+    };
+    Some(Line::from(Span::styled(
+        truncate(&text, width as usize),
+        style,
+    )))
+}
+
 /// The `Reply` editor panel: header, rule, body, rule, BBCode caps.
 #[allow(clippy::too_many_arguments)]
 fn draw_editor_panel(
@@ -1294,34 +1310,17 @@ fn draw_editor_panel(
     // every row of a 70 000-row paste, on every frame.
     s.wrap.sync(&s.body, body_area.width as usize, s.body_epoch);
     let (caret_row, caret_col) = s.wrap.caret(s.body_cursor);
-    let mut tail: Vec<Line<'static>> = Vec::new();
-    if let Some(err) = &s.error {
-        tail.push(Line::from(Span::styled(
-            format!("Error: {err}"),
-            Style::new().fg(theme.error),
-        )));
-    }
-    if s.busy {
-        tail.push(Line::from(Span::styled("Sending\u{2026}", theme.dim())));
-    }
-    let body_rows = s.wrap.row_count();
-    let total_rows = body_rows + tail.len();
     // Sliced rather than `Paragraph::scroll` (a `u16` offset) — this site
     // takes unlimited-length posts, so a draft really can pass 65,536
     // visual rows (issue #558).
     s.body_scroll = crate::editor::follow_caret(
         s.body_scroll,
         caret_row,
-        total_rows,
+        s.wrap.row_count(),
         body_area.height as usize,
     );
-    let window = crate::editor::window_lines(
-        &s.wrap,
-        &tail,
-        s.body_scroll,
-        body_area.height,
-        theme.base(),
-    );
+    let window =
+        crate::editor::window_lines(&s.wrap, s.body_scroll, body_area.height, theme.base());
     f.render_widget(Paragraph::new(window), body_area);
 
     // #709: the file prompt takes the row above the rule while it is up, so
@@ -1360,7 +1359,9 @@ fn draw_editor_panel(
             chunks[3],
         );
     } else {
-        f.render_widget(rule_line(chunks[3].width), chunks[3]);
+        let row =
+            compose_note(s, theme, chunks[3].width).unwrap_or_else(|| rule_line(chunks[3].width));
+        f.render_widget(Paragraph::new(row), chunks[3]);
     }
     let title_focused = is_new_thread && s.title_field;
     f.render_widget(
@@ -1654,6 +1655,7 @@ fn draw_preview_panel(
     area: Rect,
     theme: &Theme,
     g: &Glyphs,
+    alone: bool,
 ) {
     let block = chrome::panel(theme, g, "Preview", false, None, None);
     let inner = block.inner(area);
@@ -1668,10 +1670,12 @@ fn draw_preview_panel(
         Constraint::Min(1),
     ])
     .split(inner);
-    f.render_widget(
-        Paragraph::new(Line::from(Span::styled("as it will appear", theme.dim()))),
-        chunks[0],
-    );
+    // Without the editor beside it, this is where a failed send is said.
+    let note = alone
+        .then(|| compose_note(s, theme, chunks[0].width))
+        .flatten()
+        .unwrap_or_else(|| Line::from(Span::styled("as it will appear", theme.dim())));
+    f.render_widget(Paragraph::new(note), chunks[0]);
     let body = chunks[2];
 
     if !s
@@ -1779,9 +1783,9 @@ pub fn render_compose(
         ])
         .split(area);
         draw_editor_panel(s, f, cols[0], theme, g, true, hits);
-        draw_preview_panel(s, f, cols[1], theme, g);
+        draw_preview_panel(s, f, cols[1], theme, g, false);
     } else if s.preview {
-        draw_preview_panel(s, f, area, theme, g);
+        draw_preview_panel(s, f, area, theme, g, true);
     } else {
         draw_editor_panel(s, f, area, theme, g, true, hits);
     }
@@ -5162,6 +5166,32 @@ mod tests {
         assert_eq!(s.attachment_key, None);
         assert!(s.attachments.is_empty());
         assert!(!s.remote_attachments);
+    }
+
+    /// #177: the error and "Sending" rows were appended to the text, so a
+    /// draft that filled the pane pushed them out of sight.
+    #[test]
+    fn a_failed_send_is_visible_whatever_the_draft_looks_like() {
+        for body in ["short".to_string(), "line\n".repeat(200)] {
+            for (w, preview) in [(80, false), (80, true), (130, false)] {
+                let mut s = ComposeState {
+                    preview,
+                    error: Some("the site said no".into()),
+                    ..reply_state(&body)
+                };
+                let (rows, _) = render_compose_probe(&mut s, w, 20);
+                assert!(
+                    rows.iter().any(|r| r.contains("the site said no")),
+                    "{w} {preview}: {rows:#?}"
+                );
+                s.busy = true;
+                let (rows, _) = render_compose_probe(&mut s, w, 20);
+                assert!(
+                    rows.iter().any(|r| r.contains("Sending")),
+                    "{w} {preview}: {rows:#?}"
+                );
+            }
+        }
     }
 
     /// #709: `^F` opens a path prompt (a terminal has no file picker), the
