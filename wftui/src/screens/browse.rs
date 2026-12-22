@@ -2486,7 +2486,7 @@ pub fn thread_view_key(s: &mut ThreadViewState, key: KeyEvent) -> Action {
         s.confirm_delete = None;
     }
     if s.link_popup {
-        return link_popup_key(s, key);
+        return link_popup_key(&s.links, &mut s.link_popup, &mut s.sel_local, key);
     }
     match key.code {
         KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('h') | KeyCode::Left => Action::PopScreen,
@@ -2666,15 +2666,7 @@ pub fn thread_view_key(s: &mut ThreadViewState, key: KeyEvent) -> Action {
             Action::None
         }
         KeyCode::Char('m') => Action::MarkThreadRead(s.thread.thread_id),
-        KeyCode::Char('o') => {
-            if !s.links.is_empty() {
-                s.sel_local = s.sel_local.min(s.links.len().saturating_sub(1));
-                s.link_popup = true;
-                Action::None
-            } else {
-                Action::Notice("No links in this thread.".into())
-            }
-        }
+        KeyCode::Char('o') => open_link_popup(&s.links, &mut s.link_popup, &mut s.sel_local),
         KeyCode::Char('u') => match s
             .posts
             .get(s.sel_post)
@@ -2731,34 +2723,47 @@ pub(crate) fn open_post_image(s: &ThreadViewState, n: usize) -> Action {
     }
 }
 
-fn link_popup_key(s: &mut ThreadViewState, key: KeyEvent) -> Action {
-    if s.links.is_empty() {
-        s.link_popup = false;
+/// `o`: list the links, or say that there are none.
+pub(super) fn open_link_popup(links: &[String], open: &mut bool, sel: &mut usize) -> Action {
+    if links.is_empty() {
+        return Action::Notice("No links on this page.".into());
+    }
+    *sel = (*sel).min(links.len() - 1);
+    *open = true;
+    Action::None
+}
+
+/// The links popup's keys, for a thread and for a conversation.
+pub(super) fn link_popup_key(
+    links: &[String],
+    open: &mut bool,
+    sel: &mut usize,
+    key: KeyEvent,
+) -> Action {
+    if links.is_empty() {
+        *open = false;
         return Action::None;
     }
-    s.sel_local = s.sel_local.min(s.links.len().saturating_sub(1));
+    *sel = (*sel).min(links.len() - 1);
     match key.code {
-        KeyCode::Esc | KeyCode::Char('q') => {
-            s.link_popup = false;
-            Action::None
-        }
-        KeyCode::Up | KeyCode::Char('k') => {
-            s.sel_local = s.sel_local.saturating_sub(1);
-            Action::None
-        }
-        KeyCode::Down | KeyCode::Char('j') => {
-            if s.sel_local + 1 < s.links.len() {
-                s.sel_local += 1;
-            }
-            Action::None
-        }
+        KeyCode::Esc | KeyCode::Char('q') => *open = false,
+        KeyCode::Up | KeyCode::Char('k') => *sel = sel.saturating_sub(1),
+        KeyCode::Down | KeyCode::Char('j') => *sel = (*sel + 1).min(links.len() - 1),
         KeyCode::Enter => {
-            let sel = s.sel_local.min(s.links.len().saturating_sub(1));
-            s.link_popup = false;
-            Action::OpenUrl(s.links[sel].clone())
+            *open = false;
+            return Action::OpenUrl(links[*sel].clone());
         }
-        _ => Action::None,
+        _ => {}
     }
+    Action::None
+}
+
+pub(super) fn link_popup_hints() -> Hints {
+    Hints::with_short(
+        &[("Enter", "open"), ("j/k", "move"), ("Esc", "close")],
+        &[("Enter", "open"), ("j/k", ""), ("Esc", "close")],
+        0,
+    )
 }
 
 /// The reader may mark (or unmark) `post` as the solution — the parts of
@@ -2785,11 +2790,7 @@ pub fn thread_view_hints(s: &ThreadViewState) -> Hints {
         );
     }
     if s.link_popup {
-        return Hints::with_short(
-            &[("Enter", "open"), ("j/k", "move"), ("Esc", "close")],
-            &[("Enter", "open"), ("j/k", ""), ("Esc", "close")],
-            0,
-        );
+        return link_popup_hints();
     }
     // #708: the post-specific keys are advertised only where the API said
     // this reader may use them — a cap that 403s is the bug #561 fixed.
@@ -3012,36 +3013,7 @@ pub fn render_thread_view(
             Hit::Link(url.clone()),
         );
     }
-    // Inline link markers. A link inside a post body renders as `label [n]`
-    // (hard rule 1 forbids OSC 8 in span content), so the bracketed number IS
-    // the clickable part of that link — the `[n] url` rows under the post are
-    // the other half of the same affordance.
-    let link_mark = link_style(theme);
-    for row in 0..inner.height {
-        let Some(line) = s.lines.get(s.scroll + row as usize) else {
-            break;
-        };
-        let mut x = inner.x;
-        for span in &line.spans {
-            let w = cell_width(&span.content) as u16;
-            // The underline is what makes a marker a marker on the mono
-            // tier: there `link` and body text are both Color::Reset, so
-            // keying on the foreground alone turned every literal "[1]" in
-            // a pasted log into a clickable link (#50). theme.link() never
-            // omits it, and no body/code/dim style carries it.
-            if span.style.fg == link_mark.fg
-                && span
-                    .style
-                    .add_modifier
-                    .contains(ratatui::style::Modifier::UNDERLINED)
-                && let Some(n) = link_marker_index(&span.content)
-                && let Some(url) = s.links.get(n - 1)
-            {
-                hits.push(Rect::new(x, inner.y + row, w, 1), Hit::Link(url.clone()));
-            }
-            x = x.saturating_add(w);
-        }
-    }
+    link_marker_hits(&s.lines, s.scroll, &s.links, inner, theme, hits);
     for &(line, n) in &s.image_lines {
         if line < s.scroll || line >= s.scroll + inner.height as usize {
             continue;
@@ -3104,45 +3076,98 @@ pub fn render_thread_view(
     }
 
     if s.link_popup {
-        let popup_area =
-            super::centered_box(area, area.width.min(70), (s.links.len() as u16 + 4).min(20));
-        let popup = chrome::panel(
-            theme,
-            g,
-            "Links",
-            true,
-            Some("Enter open \u{00B7} Esc close"),
-            None,
-        );
-        let p_inner = popup.inner(popup_area);
-        f.render_widget(ratatui::widgets::Clear, popup_area);
-        f.render_widget(popup, popup_area);
-        let items: Vec<ListItem> = s
-            .links
-            .iter()
-            .enumerate()
-            .map(|(i, url)| {
-                ListItem::new(Line::from(vec![
-                    Span::styled(format!(" [{}] ", i + 1), Style::new().fg(theme.accent)),
-                    Span::styled(url.clone(), link_style(theme)),
-                ]))
-            })
-            .collect();
-        let sel = s.sel_local.min(s.links.len().saturating_sub(1));
-        let mut state = ListState::default().with_selected(Some(sel));
-        f.render_stateful_widget(
-            List::new(items).highlight_style(theme.selected()),
-            p_inner,
-            &mut state,
-        );
-        // The popup is an overlay of this screen's own: clicking a row opens
-        // that link, and clicking anywhere else — including its own border
-        // and empty rows — closes it, rather than reaching a post behind it.
-        hits.push(area, Hit::CloseOverlay);
-        let links = s.links.clone();
-        hits.rows(p_inner, state.offset(), links.len(), |i| {
-            Hit::Link(links[i].clone())
-        });
+        render_link_popup(&s.links, s.sel_local, f, area, theme, g, hits);
+    }
+}
+
+/// The links popup over `area`, for a thread and for a conversation.
+pub(super) fn render_link_popup(
+    links: &[String],
+    sel: usize,
+    f: &mut ratatui::Frame,
+    area: Rect,
+    theme: &Theme,
+    g: &Glyphs,
+    hits: &mut HitMap,
+) {
+    let popup_area =
+        super::centered_box(area, area.width.min(70), (links.len() as u16 + 4).min(20));
+    let popup = chrome::panel(
+        theme,
+        g,
+        "Links",
+        true,
+        Some("Enter open \u{00B7} Esc close"),
+        None,
+    );
+    let p_inner = popup.inner(popup_area);
+    f.render_widget(ratatui::widgets::Clear, popup_area);
+    f.render_widget(popup, popup_area);
+    let items: Vec<ListItem> = links
+        .iter()
+        .enumerate()
+        .map(|(i, url)| {
+            ListItem::new(Line::from(vec![
+                Span::styled(format!(" [{}] ", i + 1), Style::new().fg(theme.accent)),
+                Span::styled(url.clone(), link_style(theme)),
+            ]))
+        })
+        .collect();
+    let sel = sel.min(links.len().saturating_sub(1));
+    let mut state = ListState::default().with_selected(Some(sel));
+    f.render_stateful_widget(
+        List::new(items).highlight_style(theme.selected()),
+        p_inner,
+        &mut state,
+    );
+    // The popup is an overlay of this screen's own: clicking a row opens
+    // that link, and clicking anywhere else — including its own border
+    // and empty rows — closes it, rather than reaching a post behind it.
+    hits.push(area, Hit::CloseOverlay);
+    hits.rows(p_inner, state.offset(), links.len(), |i| {
+        Hit::Link(links[i].clone())
+    });
+}
+
+/// Inline link markers. A link inside a post body renders as `label [n]`
+/// (hard rule 1 forbids OSC 8 in span content), so the bracketed number IS
+/// the clickable part of that link — the `[n] url` rows under a thread's post
+/// are the other half of the same affordance.
+pub(super) fn link_marker_hits(
+    lines: &[Line<'static>],
+    scroll: usize,
+    links: &[String],
+    area: Rect,
+    theme: &Theme,
+    hits: &mut HitMap,
+) {
+    let link_mark = link_style(theme);
+    for (row, line) in lines
+        .iter()
+        .skip(scroll)
+        .take(area.height as usize)
+        .enumerate()
+    {
+        let mut x = area.x;
+        for span in &line.spans {
+            let w = cell_width(&span.content) as u16;
+            // The underline is what makes a marker a marker on the mono
+            // tier: there `link` and body text are both Color::Reset, so
+            // keying on the foreground alone turned every literal "[1]" in
+            // a pasted log into a clickable link (#50). theme.link() never
+            // omits it, and no body/code/dim style carries it.
+            if span.style.fg == link_mark.fg
+                && span.style.add_modifier.contains(Modifier::UNDERLINED)
+                && let Some(n) = link_marker_index(&span.content)
+                && let Some(url) = links.get(n - 1)
+            {
+                hits.push(
+                    Rect::new(x, area.y + row as u16, w, 1),
+                    Hit::Link(url.clone()),
+                );
+            }
+            x = x.saturating_add(w);
+        }
     }
 }
 

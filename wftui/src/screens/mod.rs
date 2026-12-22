@@ -708,6 +708,10 @@ pub struct ConversationViewState {
     pub view_rows: usize,
     pub sel_msg: usize,
     pub msg_line_offsets: Vec<usize>,
+    /// The page's links in `[n]` order, and the `o` list of them.
+    pub links: Vec<String>,
+    pub link_popup: bool,
+    pub sel_link: usize,
     /// What `lines`/`msg_line_offsets` were last built for: the pane width,
     /// the spoiler flag and the minute, because the headers say how old each
     /// message is (#166). `None` forces a rebuild — every writer of
@@ -1877,7 +1881,7 @@ impl Screen {
             Screen::NewConversation(n) if n.busy => EscIntent::Blocked(
                 "Resolving recipients\u{2026} Esc cannot cancel it \u{2014} wait for the result.",
             ),
-            Screen::ThreadView(s) if s.link_popup => EscIntent::Screen,
+            _ if self.link_popup_open() => EscIntent::Screen,
             Screen::Compose(_) | Screen::NewConversation(_) => EscIntent::Screen,
             Screen::Search(s) if s.input_mode => EscIntent::Screen,
             // In the field Esc goes back to reading; while an answer is
@@ -1889,10 +1893,39 @@ impl Screen {
 
     pub fn input_capture(&self) -> bool {
         match self {
-            Screen::ThreadView(s) => s.link_popup,
             Screen::Login(s) => matches!(s.stage, LoginStage::Pasting { .. }),
             Screen::Setup(_) => true,
-            _ => false,
+            _ => self.link_popup_open(),
+        }
+    }
+
+    /// The links popup's flag, on the screens that have one. The Inbox's
+    /// belongs to its conversation pane.
+    fn link_popup(&self) -> Option<&bool> {
+        match self {
+            Screen::ThreadView(s) => Some(&s.link_popup),
+            Screen::ConversationView(s) => Some(&s.link_popup),
+            Screen::Inbox(ib) if ib.focus == InboxPane::View => {
+                ib.view.as_ref().map(|v| &v.link_popup)
+            }
+            _ => None,
+        }
+    }
+
+    fn link_popup_open(&self) -> bool {
+        self.link_popup().is_some_and(|open| *open)
+    }
+
+    pub fn close_link_popup(&mut self) {
+        match self {
+            Screen::ThreadView(s) => s.link_popup = false,
+            Screen::ConversationView(s) => s.link_popup = false,
+            Screen::Inbox(ib) => {
+                if let Some(v) = ib.view.as_mut() {
+                    v.link_popup = false;
+                }
+            }
+            _ => {}
         }
     }
 

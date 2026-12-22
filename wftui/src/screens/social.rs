@@ -14,7 +14,10 @@ use ratatui::widgets::{List, ListItem, Paragraph};
 use super::{
     Action, AlertsState, ConversationViewState, ConversationsState, InboxPane, InboxState,
     InboxTab, NewConversationState,
-    browse::{push_bbcode, truncate},
+    browse::{
+        link_marker_hits, link_popup_hints, link_popup_key, open_link_popup, push_bbcode,
+        render_link_popup, truncate, wrap_spans,
+    },
 };
 use common::models::{Alert, Conversation};
 
@@ -39,6 +42,9 @@ pub fn inbox_hints(s: &InboxState) -> Hints {
     // while the keys that DO work (`n/N` next/prev message, `p/P` profile,
     // `[/]` page) went unadvertised.
     if s.focus == InboxPane::View && s.view.is_some() {
+        if s.view.as_ref().is_some_and(|v| v.link_popup) {
+            return link_popup_hints();
+        }
         let x_label = if s.view.as_ref().is_some_and(|v| v.reveal_spoilers) {
             "hide"
         } else {
@@ -49,6 +55,7 @@ pub fn inbox_hints(s: &InboxState) -> Hints {
                 ("r", "reply"),
                 ("j/k", "scroll"),
                 ("n/N", "msg"),
+                ("o", "links"),
                 ("x", x_label),
                 ("p/P", "profile"),
                 ("[/]", "page"),
@@ -116,6 +123,11 @@ pub fn inbox_hints(s: &InboxState) -> Hints {
 /// work from the list regardless of which tab is active; from the view pane `r`
 /// is handled identically inside `conversation_view_key_inner`.
 pub fn inbox_key(s: &mut InboxState, key: KeyEvent) -> Action {
+    if s.focus == InboxPane::View
+        && let Some(v) = s.view.as_mut().filter(|v| v.link_popup)
+    {
+        return link_popup_key(&v.links, &mut v.link_popup, &mut v.sel_link, key);
+    }
     if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
         match s.focus {
             InboxPane::List => return Action::SwitchInboxTab(s.tab.other()),
@@ -255,6 +267,22 @@ fn alerts_list_key(a: &mut AlertsState, key: KeyEvent) -> Action {
 }
 
 pub fn render_inbox(
+    s: &mut InboxState,
+    f: &mut ratatui::Frame,
+    area: Rect,
+    theme: &Theme,
+    g: &Glyphs,
+    hits: &mut HitMap,
+) {
+    render_inbox_panes(s, f, area, theme, g, hits);
+    if s.focus == InboxPane::View
+        && let Some(v) = s.view.as_ref().filter(|v| v.link_popup)
+    {
+        render_link_popup(&v.links, v.sel_link, f, area, theme, g, hits);
+    }
+}
+
+fn render_inbox_panes(
     s: &mut InboxState,
     f: &mut ratatui::Frame,
     area: Rect,
@@ -752,13 +780,13 @@ fn render_inbox_view_panel(
         Style::new().fg(theme.accent),
     );
     f.render_widget(Paragraph::new(window), body_area);
-    message_hits(view, body_area, hits);
+    message_hits(view, body_area, theme, hits);
 }
 
 /// One `Hit::Post` per drawn row of a message card, so a click anywhere in a
 /// DM selects the message it landed in — the same thing `n`/`N` do, and the
 /// same `msg_line_offsets` they navigate by.
-fn message_hits(view: &ConversationViewState, area: Rect, hits: &mut HitMap) {
+fn message_hits(view: &ConversationViewState, area: Rect, theme: &Theme, hits: &mut HitMap) {
     for row in 0..area.height {
         let line = view.scroll + row as usize;
         if line >= view.lines.len() {
@@ -776,6 +804,7 @@ fn message_hits(view: &ConversationViewState, area: Rect, hits: &mut HitMap) {
             Hit::Post(msg),
         );
     }
+    link_marker_hits(&view.lines, view.scroll, &view.links, area, theme, hits);
 }
 
 /// Left content, then padding, then right-aligned content — a small local
@@ -796,66 +825,6 @@ fn justify_line(
     } else {
         Line::from(left)
     }
-}
-
-/// Greedy word-wrap over styled spans for the message-card body — a smaller
-/// cousin of ThreadView's wrapper (also private to `browse`). Good enough for
-/// a compact preview card; it does not try to preserve exact inter-word
-/// spacing beyond a single space.
-///
-/// `width` is terminal *cells* — measured with `chrome::cell_width`, not
-/// `chars().count()` — because the body is drawn via `Paragraph::scroll`
-/// with no `Wrap`, so a line this function judges to fit is never re-checked
-/// by ratatui: a CJK/emoji body billed one cell per (2-cell) character would
-/// silently lose roughly half of every line to the panel's own clipping
-/// (issue #515).
-fn wrap_line(spans: &[Span<'static>], width: usize) -> Vec<Vec<Span<'static>>> {
-    let width = width.max(1);
-    let mut out: Vec<Vec<Span<'static>>> = Vec::new();
-    let mut line: Vec<Span<'static>> = Vec::new();
-    let mut used = 0usize;
-    for sp in spans {
-        for word in sp.content.split_whitespace() {
-            let wlen = chrome::cell_width(word);
-            if wlen > width {
-                if used > 0 {
-                    out.push(std::mem::take(&mut line));
-                }
-                let mut rest = word;
-                while chrome::cell_width(rest) > width {
-                    let mut head = chrome::take_cells(rest, width);
-                    if head.is_empty() {
-                        // A single character wider than the whole line: take
-                        // it anyway so the loop always makes progress
-                        // (mirrors browse::wrap_spans's identical hard-split
-                        // case).
-                        if let Some(c) = rest.chars().next() {
-                            head.push(c);
-                        }
-                    }
-                    let bytes = head.len();
-                    out.push(vec![Span::styled(head, sp.style)]);
-                    rest = &rest[bytes..];
-                }
-                line.push(Span::styled(rest.to_string(), sp.style));
-                used = chrome::cell_width(rest);
-                continue;
-            }
-            if used > 0 && used + 1 + wlen > width {
-                out.push(std::mem::take(&mut line));
-                used = 0;
-            } else if used > 0 {
-                line.push(Span::raw(" "));
-                used += 1;
-            }
-            line.push(Span::styled(word.to_string(), sp.style));
-            used += wlen;
-        }
-    }
-    if !line.is_empty() || out.is_empty() {
-        out.push(line);
-    }
-    out
 }
 
 // ================= conversation view (standalone + shared) =================
@@ -914,6 +883,8 @@ impl ConversationViewState {
         let body_w = width.saturating_sub(3).max(4);
         let mut lines: Vec<Line<'static>> = Vec::new();
         let mut offsets: Vec<usize> = Vec::new();
+        // One numbering for the page: a number has to name one link.
+        let mut links = Vec::new();
         for msg in self.messages.iter() {
             offsets.push(lines.len());
             let header_left = vec![
@@ -931,7 +902,6 @@ impl ConversationViewState {
             // (#25), so every card lays its gutter down faint.
             let gutter_style = theme.faint();
             let mut sink: Vec<Line<'static>> = Vec::new();
-            let mut links = Vec::new();
             push_bbcode(
                 &mut sink,
                 &mut links,
@@ -941,7 +911,7 @@ impl ConversationViewState {
                 self.reveal_spoilers,
             );
             for logical in sink {
-                for wrapped in wrap_line(&logical.spans, body_w) {
+                for wrapped in wrap_spans(&logical.spans, body_w) {
                     let mut spans = vec![
                         Span::raw(" "),
                         Span::styled(g.gutter.to_string(), gutter_style),
@@ -954,11 +924,15 @@ impl ConversationViewState {
             lines.push(Line::from(Span::raw("")));
         }
         self.lines = lines;
+        self.links = links;
         self.msg_line_offsets = offsets;
     }
 }
 
 pub fn conversation_view_key(s: &mut ConversationViewState, key: KeyEvent) -> Action {
+    if s.link_popup {
+        return link_popup_key(&s.links, &mut s.link_popup, &mut s.sel_link, key);
+    }
     match key.code {
         KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('h') | KeyCode::Left => Action::PopScreen,
         _ => conversation_view_key_inner(s, key),
@@ -1053,17 +1027,22 @@ fn conversation_view_key_inner(s: &mut ConversationViewState, key: KeyEvent) -> 
                 Action::Notice("No conversation starter profile available.".into())
             }
         }
+        KeyCode::Char('o') => open_link_popup(&s.links, &mut s.link_popup, &mut s.sel_link),
         KeyCode::Char('r') => Action::StartReplyConversation(s.conversation.clone()),
         _ => Action::None,
     }
 }
 
 pub fn conversation_view_hints(s: &ConversationViewState) -> Hints {
+    if s.link_popup {
+        return link_popup_hints();
+    }
     Hints::with_short(
         &[
             ("r", "reply"),
             ("j/k", "scroll"),
             ("n/N", "next/prev msg"),
+            ("o", "links"),
             ("x", if s.reveal_spoilers { "hide" } else { "reveal" }),
             ("p", "author profile"),
             ("P", "starter profile"),
@@ -1174,7 +1153,10 @@ pub fn render_conversation_view(
         Style::new().fg(theme.accent),
     );
     f.render_widget(Paragraph::new(window), view);
-    message_hits(s, view, hits);
+    message_hits(s, view, theme, hits);
+    if s.link_popup {
+        render_link_popup(&s.links, s.sel_link, f, area, theme, g, hits);
+    }
 }
 
 // ================= new conversation =================
@@ -2227,17 +2209,91 @@ mod tests {
         KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)
     }
 
+    /// #201: the wrapper put one space between any two styled runs and
+    /// dropped the ones the author wrote.
+    #[test]
+    fn a_message_keeps_the_spacing_it_was_written_with() {
+        let mut s = sample_inbox_state();
+        s.focus = InboxPane::View;
+        s.view.as_mut().expect("view").messages[0].message =
+            "[B]Note[/B]: two  spaces\n[CODE]if x:\n    y = 1[/CODE]".into();
+        let rows = render_rows_inbox(&mut s, 120, 24);
+        for text in ["Note: two  spaces", " if x:", "     y = 1"] {
+            assert!(
+                rows.iter().any(|r| r.contains(text)),
+                "{text:?} is missing: {rows:#?}"
+            );
+        }
+    }
+
+    /// #201: links in a message were numbered and could not be opened.
+    #[test]
+    fn a_link_in_a_message_opens_from_the_keyboard() {
+        let linked = |s: &mut InboxState| {
+            let messages = &mut s.view.as_mut().expect("view").messages;
+            messages[0].message = "see [URL=https://example.com/a]docs[/URL]".into();
+            messages[1].message = "and [URL=https://example.com/b]more[/URL]".into();
+        };
+        let code = |c| KeyEvent::new(c, KeyModifiers::NONE);
+
+        let mut inbox = sample_inbox_state();
+        inbox.focus = InboxPane::View;
+        assert!(matches!(inbox_key(&mut inbox, key('o')), Action::Notice(_)));
+        linked(&mut inbox);
+        inbox.view.as_mut().expect("view").built = None;
+        let rows = render_rows_inbox(&mut inbox, 120, 24);
+        assert!(rows.iter().any(|r| r.contains("docs [1]")), "{rows:#?}");
+        assert!(rows.iter().any(|r| r.contains("more [2]")), "{rows:#?}");
+        assert!(inbox_hints(&inbox).keys.iter().any(|(k, _)| *k == "o"));
+        assert!(matches!(inbox_key(&mut inbox, key('o')), Action::None));
+        let rows = render_rows_inbox(&mut inbox, 120, 24);
+        assert!(
+            rows.iter().any(|r| r.contains("[2] https://example.com/b")),
+            "{rows:#?}"
+        );
+        inbox_key(&mut inbox, code(KeyCode::Down));
+        assert!(matches!(
+            inbox_key(&mut inbox, code(KeyCode::Enter)),
+            Action::OpenUrl(url) if url == "https://example.com/b"
+        ));
+
+        let mut inbox = sample_inbox_state();
+        linked(&mut inbox);
+        let mut alone = inbox.view.take().expect("view");
+        alone.rebuild_message_lines(&Theme::truecolor(), &crate::glyph::UNICODE, 78);
+        assert!(
+            conversation_view_hints(&alone)
+                .keys
+                .iter()
+                .any(|(k, _)| *k == "o")
+        );
+        assert!(matches!(
+            conversation_view_key(&mut alone, key('o')),
+            Action::None
+        ));
+        // Closing the popup is not leaving the conversation.
+        assert!(matches!(
+            conversation_view_key(&mut alone, code(KeyCode::Esc)),
+            Action::None
+        ));
+        conversation_view_key(&mut alone, key('o'));
+        assert!(matches!(
+            conversation_view_key(&mut alone, code(KeyCode::Enter)),
+            Action::OpenUrl(url) if url == "https://example.com/a"
+        ));
+    }
+
     /// A CJK DM body has no whitespace, so it takes the hard-break path;
     /// every returned line must still fit in `width` *cells* (issue #515) —
     /// a char-count budget would let a 20-ideograph body overflow to twice
     /// the requested width and get silently clipped by the un-`Wrap`ped
     /// Paragraph that renders it.
     #[test]
-    fn wrap_line_measures_cjk_bodies_in_cells_not_chars() {
+    fn wrap_spans_measures_cjk_bodies_in_cells_not_chars() {
         let body = "视频编辑软件推荐帮助教程升级指南论坛社区管理".to_string(); // 22 ideographs, no whitespace
         let spans = vec![Span::raw(body)];
         for width in [10usize, 20, 30, 45] {
-            let lines = wrap_line(&spans, width);
+            let lines = wrap_spans(&spans, width);
             for line in &lines {
                 let w: usize = line.iter().map(Span::width).sum();
                 assert!(w <= width, "width {width}: line is {w} cells: {line:?}");

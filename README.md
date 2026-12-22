@@ -194,7 +194,7 @@ Press `g`, then one letter. The which-key panel appears bottom-right; `Esc` or a
 | Thread view | `r` reply (or resume draft), `Q` quote, `W` open video, `e` edit, `D` delete, `l` like/react, `v`/`V` vote, `o` links, `x` reveal/hide spoilers, `u` open on web, `R` retry on error |
 | Composer | `Ctrl+S` send/post, `Ctrl+O` preview, `Ctrl+F` attach, `Ctrl+X` discard a resumed draft, `Ctrl+Y` paste, `Tab` next field (new thread) or indent, `Esc` close (draft is kept) |
 | Inbox (list) | `Enter` open/read, `Tab` switch Conversations/Alerts, `n` new message, `m` mark read, `R` refresh |
-| Inbox (view pane) / Conversation | `r` reply, `n`/`N` next/previous message, `x` spoilers, `p`/`P` author/starter profile, `[` `]` page |
+| Inbox (view pane) / Conversation | `r` reply, `n`/`N` next/previous message, `o` links, `x` spoilers, `p`/`P` author/starter profile, `[` `]` page |
 | Search | `Enter` open/search, `i` edit query / new search, `t` result type, `o` order, `[` `]` page |
 | Media Gallery | `Enter` browse/view, `o` open on web, `Tab` pane, `R` refresh |
 | Resources / Resource view | `Enter` view, `d` download, `o` open on web, `R` refresh |

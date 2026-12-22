@@ -10603,6 +10603,77 @@ mod tests {
         assert_eq!(app.screens.len(), depth, "no duplicate view while loading");
     }
 
+    /// #201: the links popup of a conversation is an overlay like the thread
+    /// view's: Esc and a click beside it close it, and a link in the text can
+    /// be clicked.
+    #[tokio::test]
+    async fn a_messages_links_can_be_clicked_and_their_popup_closed() {
+        let view = || screens::ConversationViewState {
+            conversation: Conversation {
+                conversation_id: 7,
+                title: "Hello".into(),
+                ..Default::default()
+            },
+            messages: vec![common::models::ConversationMessage {
+                message_id: 1,
+                username: "kemical".into(),
+                message: "see [URL=https://example.com/a]docs[/URL]".into(),
+                ..Default::default()
+            }],
+            page: 1,
+            last_page: 1,
+            ..Default::default()
+        };
+        let screens = [
+            Screen::ConversationView(view()),
+            Screen::Inbox(screens::InboxState {
+                focus: screens::InboxPane::View,
+                view: Some(view()),
+                ..Default::default()
+            }),
+        ];
+        let link = Hit::Link("https://example.com/a".into());
+        for screen in screens {
+            for width in [80, 120] {
+                let mut app = home_app();
+                app.api = Arc::new(RecordingApi::default());
+                app.screens.push(match &screen {
+                    Screen::ConversationView(_) => Screen::ConversationView(view()),
+                    _ => Screen::Inbox(screens::InboxState {
+                        focus: screens::InboxPane::View,
+                        view: Some(view()),
+                        ..Default::default()
+                    }),
+                });
+                let depth = app.screens.len();
+                frame(&mut app, width, 24);
+                assert!(find_hit(&app, width, 24, |h| h == &link).is_some());
+                assert!(find_hit(&app, width, 24, |h| h == &Hit::CloseOverlay).is_none());
+
+                for close in ["esc", "click"] {
+                    type_keys(&mut app, "o");
+                    frame(&mut app, width, 24);
+                    assert!(find_hit(&app, width, 24, |h| h == &link).is_some());
+                    let (x, y) = find_hit(&app, width, 24, |h| h == &Hit::CloseOverlay)
+                        .expect("a popup to close");
+                    // The keyboard is the popup's: `a` does not open Alerts.
+                    type_keys(&mut app, "a");
+                    if close == "esc" {
+                        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+                    } else {
+                        click(&mut app, x, y);
+                    }
+                    frame(&mut app, width, 24);
+                    assert!(
+                        find_hit(&app, width, 24, |h| h == &Hit::CloseOverlay).is_none(),
+                        "{close} closes it"
+                    );
+                    assert_eq!(app.screens.len(), depth, "{close} stays on the screen");
+                }
+            }
+        }
+    }
+
     /// #667: re-opening the conversation already loading in the view pane
     /// must not fire a second fetch over the first — ConversationLoaded
     /// matches by id only, so the last reply to land would win.

@@ -499,10 +499,10 @@ impl App {
                 }
             }
             Hit::Link(url) => {
-                // A link row inside the thread view's popup closes it, the
-                // same as Enter there.
-                if let Some(Screen::ThreadView(v)) = self.screens.last_mut() {
-                    v.link_popup = false;
+                // A link row inside a links popup closes it, the same as
+                // Enter there.
+                if let Some(screen) = self.screens.last_mut() {
+                    screen.close_link_popup();
                 }
                 self.open_url(&url);
             }
@@ -650,8 +650,8 @@ impl App {
                 .resolve(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &[]);
             return;
         }
-        if let Some(Screen::ThreadView(v)) = self.screens.last_mut() {
-            v.link_popup = false;
+        if let Some(screen) = self.screens.last_mut() {
+            screen.close_link_popup();
         }
     }
 
