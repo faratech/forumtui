@@ -5317,6 +5317,24 @@ mod tests {
         );
     }
 
+    /// #230: with the Inbox on top already, nothing loaded its list again, so
+    /// the conversation that was just started was not in it.
+    #[tokio::test]
+    async fn a_started_conversation_without_an_id_reloads_the_inbox() {
+        let mut app = test_app();
+        app.screens.push(screens::home_state(false));
+        app.screens
+            .push(Screen::Inbox(screens::InboxState::default()));
+        app.screens.push(Screen::NewConversation(
+            screens::NewConversationState::default(),
+        ));
+        app.handle_msg(Msg::ConvoCreated(Ok(Conversation::default())));
+        match app.screens.last() {
+            Some(Screen::Inbox(inbox)) => assert!(inbox.convos.loading),
+            _ => panic!("the inbox"),
+        }
+    }
+
     /// Issue #541: a dual-pane Inbox primes its view pane with the newest
     /// conversation before the user has selected anything. That load must not
     /// mark it read on the server; the load the user actually asked for must,

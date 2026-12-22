@@ -1105,8 +1105,14 @@ impl App {
                     }
                     if conv.conversation_id == 0 {
                         // It was started, but the reply naming it could not
-                        // be read (#171). The refreshed list shows it.
+                        // be read (#171). The refreshed list shows it. An
+                        // Inbox that is there already loads nothing by
+                        // itself (#230).
+                        let open = self.inbox_mut().is_some();
                         self.open_inbox(screens::InboxTab::Conversations);
+                        if open {
+                            self.load_conversations(1);
+                        }
                     } else {
                         self.open_conversation(conv);
                     }
