@@ -720,12 +720,19 @@ pub fn manual_install_command(staged: &Path, exe: &Path) -> String {
 pub fn install_over(staged: &Path, exe: &Path, how: Install) -> std::io::Result<()> {
     let new = token::sibling_with_suffix(exe, "new");
     let _ = std::fs::remove_file(&new);
-    std::fs::copy(staged, &new)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o755))?;
-    }
+    let copy = || -> std::io::Result<()> {
+        std::fs::copy(staged, &new)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o755))?;
+        }
+        Ok(())
+    };
+    // A copy that breaks off (a full disk) leaves its first part behind.
+    copy().inspect_err(|_| {
+        let _ = std::fs::remove_file(&new);
+    })?;
     if let Ok(f) = std::fs::File::open(&new) {
         let _ = f.sync_all();
     }
@@ -804,8 +811,11 @@ pub fn apply_pending_update(cfg: &UpdateConfig) -> ApplyOutcome {
     };
     let Some(newest) = newest_pending(&pending).cloned() else {
         // Leftover from a previous Windows swap, unlocked now that the image
-        // that held it has exited.
-        let _ = std::fs::remove_file(token::sibling_with_suffix(exe, "old"));
+        // that held it has exited. No other platform makes one, so there a
+        // file of that name is the user's own (#218).
+        if target.is_windows() {
+            let _ = std::fs::remove_file(token::sibling_with_suffix(exe, "old"));
+        }
         return ApplyOutcome::NothingPending;
     };
     let how = match classify_exe(exe) {
@@ -2002,11 +2012,44 @@ mod tests {
         std::fs::write(&exe, b"cur").unwrap();
         let old = root.join("wftui.exe.old");
         std::fs::write(&old, b"prev").unwrap();
-        let cfg = cfg_at(&root.join("update"), &exe, "http://127.0.0.1:1/");
+        let mut cfg = cfg_at(&root.join("update"), &exe, "http://127.0.0.1:1/");
+        cfg.target = Some(Target::WindowsX64);
         std::fs::create_dir_all(&cfg.root).unwrap();
         assert_eq!(apply_pending_update(&cfg), ApplyOutcome::NothingPending);
         assert!(!old.exists());
         assert_eq!(std::fs::read(&exe).unwrap(), b"cur");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// #218: only the Windows swap leaves a `.old` behind. On Linux that
+    /// name is a file of the user's own, a copy kept before an upgrade.
+    #[test]
+    fn start_up_on_linux_leaves_a_users_own_old_copy_alone() {
+        let root = scratch("own-old");
+        let exe = root.join("wftui");
+        std::fs::write(&exe, b"cur").unwrap();
+        let old = root.join("wftui.old");
+        std::fs::write(&old, b"the user's").unwrap();
+        let mut cfg = cfg_at(&root.join("update"), &exe, "http://127.0.0.1:1/");
+        cfg.target = Some(Target::LinuxX86_64);
+        std::fs::create_dir_all(&cfg.root).unwrap();
+        assert_eq!(apply_pending_update(&cfg), ApplyOutcome::NothingPending);
+        assert_eq!(std::fs::read(&old).unwrap(), b"the user's");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// #218: a copy that breaks off half way (a full disk) leaves nothing
+    /// beside the binary. `/proc/self/mem` opens like any file and then
+    /// fails to read, which is as far as a full disk gets.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_copy_that_breaks_off_leaves_no_partial_file() {
+        let root = scratch("partial");
+        let exe = root.join("wftui");
+        std::fs::write(&exe, b"cur").unwrap();
+        assert!(install_over(Path::new("/proc/self/mem"), &exe, Install::RenameOver).is_err());
+        assert_eq!(std::fs::read(&exe).unwrap(), b"cur");
+        assert!(!root.join("wftui.new").exists(), "a partial file is left");
         let _ = std::fs::remove_dir_all(&root);
     }
 
