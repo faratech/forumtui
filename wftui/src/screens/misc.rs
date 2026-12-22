@@ -5194,6 +5194,17 @@ mod tests {
         }
     }
 
+    /// #182: a tab in quoted or edited text is one cell to the caret, and
+    /// drew as none.
+    #[test]
+    fn a_tab_in_the_text_takes_the_cell_the_caret_counts() {
+        let mut s = reply_state("a\tb");
+        let (rows, (x, y)) = render_compose_probe(&mut s, 80, 20);
+        let row: Vec<char> = rows[y as usize].chars().collect();
+        assert_eq!(row[x as usize - 3..x as usize], ['a', ' ', 'b']);
+        assert_eq!(s.body, "a\tb", "the text itself keeps the tab");
+    }
+
     /// #709: `^F` opens a path prompt (a terminal has no file picker), the
     /// prompt owns the keyboard while it is up, and Enter uploads with the
     /// context the draft is for.
