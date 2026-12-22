@@ -679,12 +679,16 @@ impl WfApiClient {
 
     /// Flood-checked write (posts/threads/conversations): consumes the write
     /// gate and re-arms its cool-down on success.
+    ///
+    /// `Ok(None)` is a write that went through although its reply could not
+    /// be read (`decode_write`): the caller knows what it sent, and must not
+    /// invite the user to send it again (#171).
     async fn post_form<T: DeserializeOwned>(
         &self,
         path: &str,
         form: &[(&str, String)],
         success_penalty: Option<Duration>,
-    ) -> Result<T> {
+    ) -> Result<Option<T>> {
         let token = self
             .dispatch_token(&[&self.api_gate, &self.write_gate])
             .await?;
@@ -696,7 +700,7 @@ impl WfApiClient {
             .bearer_auth(&token)
             .send()
             .await?;
-        let out = decode(resp).await;
+        let out = decode_write(resp).await;
         if out.is_ok() {
             self.write_gate.penalize(
                 success_penalty.unwrap_or(Duration::from_millis(config::WRITE_COOLDOWN_MS)),
@@ -1205,6 +1209,57 @@ pub(crate) async fn decode<T: DeserializeOwned>(resp: reqwest::Response) -> Resu
     serde_json::from_slice(&bytes).map_err(Error::from)
 }
 
+/// Decode the reply to a write. The write happened the moment the server
+/// answered 2xx with JSON, so from there a body that is cut off or has an
+/// unexpected shape is `Ok(None)`, not an error: reporting a failure is how
+/// a reply gets posted twice (#171). A 2xx that is not JSON never reached
+/// the API (a login wall, a maintenance page), and one that names `errors`
+/// was refused.
+async fn decode_write<T: DeserializeOwned>(resp: reqwest::Response) -> Result<Option<T>> {
+    let status = resp.status().as_u16();
+    let is_json = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.to_ascii_lowercase().contains("json"));
+    if !(200..300).contains(&status) || !is_json {
+        return decode(resp).await.map(Some);
+    }
+    let bytes = match resp.bytes().await {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            tracing::warn!("the write went through, but its reply was cut off: {e}");
+            return Ok(None);
+        }
+    };
+    if let Some(refused) = api_error(&bytes, status) {
+        return Err(refused);
+    }
+    Ok(serde_json::from_slice(&bytes)
+        .inspect_err(|e| tracing::warn!("the write went through, but its reply is unreadable: {e}"))
+        .ok())
+}
+
+/// The first entry of XF's `{"errors": [...]}` envelope, if `body` is one.
+fn api_error(body: &[u8], status: u16) -> Option<Error> {
+    let first = serde_json::from_slice::<ApiErrorBody>(body)
+        .ok()?
+        .errors
+        .into_iter()
+        .next()?;
+    let max_page = first
+        .params
+        .get("max")
+        .and_then(|v| v.as_u64())
+        .map(|v| v as u32);
+    Some(Error::Api {
+        code: first.code,
+        message: first.message,
+        status,
+        max_page,
+    })
+}
+
 pub(crate) async fn error_from_response(resp: reqwest::Response) -> Error {
     let status = resp.status().as_u16();
     if status == 429 {
@@ -1224,21 +1279,8 @@ pub(crate) async fn error_from_response(resp: reqwest::Response) -> Error {
         return Error::RateLimited { retry_after };
     }
     let bytes = crate::http::read_error_body(resp).await;
-    if let Some(first) = serde_json::from_slice::<ApiErrorBody>(&bytes)
-        .ok()
-        .and_then(|parsed| parsed.errors.into_iter().next())
-    {
-        let max_page = first
-            .params
-            .get("max")
-            .and_then(|v| v.as_u64())
-            .map(|v| v as u32);
-        return Error::Api {
-            code: first.code,
-            message: first.message,
-            status,
-            max_page,
-        };
+    if let Some(e) = api_error(&bytes, status) {
+        return e;
     }
     Error::Api {
         code: "http_error".into(),
@@ -1470,8 +1512,8 @@ impl WfApi for WfApiClient {
         if let Some(key) = attachment_key {
             form.push(("attachment_key", key.to_string()));
         }
-        let created: PostCreated = self.post_form("/posts", &form, None).await?;
-        Ok(created.post)
+        let created: Option<PostCreated> = self.post_form("/posts", &form, None).await?;
+        Ok(created.map(|c| c.post).unwrap_or_default())
     }
 
     async fn create_thread(
@@ -1493,14 +1535,18 @@ impl WfApi for WfApiClient {
         if let Some(key) = attachment_key {
             form.push(("attachment_key", key.to_string()));
         }
-        let created: ThreadCreated = self
+        let created: Option<ThreadCreated> = self
             .post_form(
                 "/threads",
                 &form,
                 Some(Duration::from_millis(config::NEW_THREAD_COOLDOWN_MS)),
             )
             .await?;
-        Ok(created.thread)
+        Ok(created.map(|c| c.thread).unwrap_or_else(|| Thread {
+            node_id,
+            title: title.to_string(),
+            ..Default::default()
+        }))
     }
 
     async fn mark_thread_read(&self, id: u32, date: Option<i64>) -> Result<()> {
@@ -1671,7 +1717,7 @@ impl WfApi for WfApiClient {
     }
 
     async fn reply_conversation(&self, id: u32, message: &str) -> Result<()> {
-        let _: serde_json::Value = self
+        let _: Option<serde_json::Value> = self
             .post_form(
                 "/conversation-messages",
                 &[
@@ -1702,8 +1748,9 @@ impl WfApi for WfApiClient {
         struct ConversationCreated {
             conversation: Conversation,
         }
-        let created: ConversationCreated = self.post_form("/conversations", &form, None).await?;
-        Ok(created.conversation)
+        let created: Option<ConversationCreated> =
+            self.post_form("/conversations", &form, None).await?;
+        Ok(created.map(|c| c.conversation).unwrap_or_default())
     }
 
     async fn mark_conversation_read(&self, id: u32) -> Result<()> {
@@ -5397,6 +5444,62 @@ mod tests {
             c.fetch_bytes(u, 1024)
                 .await
                 .unwrap_or_else(|e| panic!("{u} still loads: {e:?}"));
+        }
+    }
+
+    /// #171: once the server has answered a write with a 2xx, the write
+    /// happened, whatever became of the body. Reporting it as failed made
+    /// the reader send it again.
+    #[tokio::test]
+    async fn a_write_whose_reply_body_was_cut_off_still_counts_as_sent() {
+        let server = MockServer::start().await;
+        let _env = EnvGuard::hold(&server.uri(), "/tmp/wftui-t-cutoff");
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                &br#"{"success":true,"post":{"post_id":9,"#[..],
+                "application/json",
+            ))
+            .mount(&server)
+            .await;
+        let mut c = logged_in_client("tok-1").await;
+        open_gates(&mut c);
+        c.reply(7, "text", None).await.expect("the reply was sent");
+        assert!(
+            c.write_gate.pending_wait() > Duration::from_secs(20),
+            "the cool-down follows every write that went through"
+        );
+        open_gates(&mut c);
+        let thread = c.create_thread(12, "t", "m", None).await.expect("sent");
+        assert_eq!((thread.thread_id, thread.node_id), (0, 12));
+        open_gates(&mut c);
+        c.reply_conversation(3, "text").await.expect("sent");
+        open_gates(&mut c);
+        let conv = c.create_conversation(&[5], "t", "m").await.expect("sent");
+        assert_eq!(conv.conversation_id, 0);
+    }
+
+    /// The limits of #171: a page that is not the API's (a login wall, a
+    /// maintenance page) and a reply that names errors are failures.
+    #[tokio::test]
+    async fn a_2xx_that_is_not_a_write_reply_is_still_a_failure() {
+        for (body, mime) in [
+            ("<html>maintenance</html>", "text/html"),
+            (
+                r#"{"errors":[{"code":"nope","message":"No.","params":[]}]}"#,
+                "application/json",
+            ),
+        ] {
+            let server = MockServer::start().await;
+            let _env = EnvGuard::hold(&server.uri(), "/tmp/wftui-t-not-a-write");
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(200).set_body_raw(body, mime))
+                .mount(&server)
+                .await;
+            let mut c = logged_in_client("tok-1").await;
+            open_gates(&mut c);
+            assert!(c.reply(7, "text", None).await.is_err(), "{mime}");
+            open_gates(&mut c);
+            assert!(c.reply_conversation(3, "text").await.is_err(), "{mime}");
         }
     }
 

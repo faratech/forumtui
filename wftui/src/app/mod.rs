@@ -5190,6 +5190,29 @@ mod tests {
         );
     }
 
+    /// #171: a conversation that was started although its reply could not be
+    /// read has no id here. There is nothing to open: the Inbox lists it.
+    #[tokio::test]
+    async fn a_started_conversation_without_an_id_is_not_opened() {
+        let mut app = test_app();
+        app.screens.push(screens::home_state(false));
+        app.screens.push(Screen::NewConversation(
+            screens::NewConversationState::default(),
+        ));
+        app.handle_msg(Msg::ConvoCreated(Ok(Conversation::default())));
+        assert!(
+            !app.screens
+                .iter()
+                .any(|s| matches!(s, Screen::ConversationView(_) | Screen::NewConversation(_))),
+            "neither an empty conversation nor the sent form stays up"
+        );
+        assert!(
+            app.status.contains("Conversation started"),
+            "{}",
+            app.status
+        );
+    }
+
     /// Issue #541: a dual-pane Inbox primes its view pane with the newest
     /// conversation before the user has selected anything. That load must not
     /// mark it read on the server; the load the user actually asked for must,

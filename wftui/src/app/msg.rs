@@ -1088,7 +1088,13 @@ impl App {
                     if let Some(inbox) = self.inbox_mut() {
                         inbox.tab = screens::InboxTab::Conversations;
                     }
-                    self.open_conversation(conv);
+                    if conv.conversation_id == 0 {
+                        // It was started, but the reply naming it could not
+                        // be read (#171). The refreshed list shows it.
+                        self.open_inbox(screens::InboxTab::Conversations);
+                    } else {
+                        self.open_conversation(conv);
+                    }
                 }
                 Err(e) => {
                     let nc = self.screens.iter_mut().rev().find_map(|s| match s {
