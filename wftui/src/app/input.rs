@@ -28,18 +28,6 @@ impl App {
             self.logout();
             return;
         }
-        // Retry a failed bootstrap or a paused identity check outside input
-        // fields; typing in a composer still belongs to its editor.
-        if self.bootstrap_retry_needed
-            && (self.me.is_none() || self.client.requests_paused())
-            && k.modifiers.is_empty()
-            && k.code == KeyCode::Char('r')
-            && !self.input_active()
-        {
-            self.bootstrap_retry_needed = false;
-            self.restore_session();
-            return;
-        }
         // The palette owns every key while it is up, including `?` and Esc.
         // The event is taken first so the arms can borrow `self` again.
         if let Some(event) = self.palette.as_mut().map(|p| p.key(k)) {
@@ -59,6 +47,9 @@ impl App {
         }
         if k.code == KeyCode::Char('?') && !self.input_active() {
             self.show_help = !self.show_help;
+            // `g ?` is not a chord: the key after the card would still have
+            // been read as the second half of one.
+            self.prefix = Prefix::default();
             return;
         }
         if self.show_help {
@@ -75,6 +66,19 @@ impl App {
             if let PrefixEvent::Go(target) = self.prefix.resolve(k, &self.site.quick) {
                 self.go(target);
             }
+            return;
+        }
+        // Retry a failed bootstrap or a paused identity check outside input
+        // fields; typing in a composer still belongs to its editor. Below the
+        // palette, the help card and the chord, which own their next key.
+        if self.bootstrap_retry_needed
+            && (self.me.is_none() || self.client.requests_paused())
+            && k.modifiers.is_empty()
+            && k.code == KeyCode::Char('r')
+            && !self.input_active()
+        {
+            self.bootstrap_retry_needed = false;
+            self.restore_session();
             return;
         }
         let capture = self

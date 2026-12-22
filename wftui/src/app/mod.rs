@@ -5900,6 +5900,63 @@ mod tests {
         assert!(real_invalid_grant.ends_session());
     }
 
+    /// #214: the retry key is for the screen. The palette and the `g` chord
+    /// each own the next key while they are open.
+    #[tokio::test]
+    async fn the_retry_key_does_not_take_r_from_the_palette_or_a_chord() {
+        let paused = || {
+            let mut app = home_app();
+            app.client.pause_requests();
+            app.bootstrap_retry_needed = true;
+            app
+        };
+        let press = |app: &mut App, c: char| {
+            app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        };
+
+        let mut app = paused();
+        press(&mut app, ':');
+        press(&mut app, 'r');
+        assert_eq!(app.palette.as_ref().map(|p| p.query.as_str()), Some("r"));
+        assert!(app.bootstrap_retry_needed, "typed, not a retry");
+
+        let mut app = paused();
+        press(&mut app, 'g');
+        press(&mut app, 'r');
+        assert!(
+            matches!(app.screens.last(), Some(Screen::Resources(_))),
+            "g r opens the resources"
+        );
+        assert!(app.bootstrap_retry_needed, "a chord, not a retry");
+
+        let mut app = paused();
+        press(&mut app, '?');
+        press(&mut app, 'r');
+        assert!(!app.show_help, "any key closes the help card");
+        assert!(app.bootstrap_retry_needed, "and does nothing else");
+
+        press(&mut app, 'r');
+        assert!(
+            !app.bootstrap_retry_needed,
+            "on the screen itself it retries"
+        );
+    }
+
+    /// #214: `g ?` opens the help, and the key after the help was still read
+    /// as the second half of the chord.
+    #[tokio::test]
+    async fn opening_help_ends_a_pending_chord() {
+        let mut app = home_app();
+        for c in ['g', '?', 'x'] {
+            app.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        assert!(!app.show_help, "the last key closed it");
+        assert!(!app.prefix.armed());
+        let depth = app.screens.len();
+        app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
+        assert_eq!(app.screens.len(), depth, "`m` is not `g m` here");
+    }
+
     /// Issue #551: a transient (transport/5xx) bootstrap failure must keep
     /// the Home screen up (no Login pushed), arm the retry, and word the
     /// status as "press r to retry" rather than "log in again" — and that
