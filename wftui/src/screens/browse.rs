@@ -2122,7 +2122,7 @@ impl ThreadViewState {
                 // its place in post_images() order either way, so the `ord`
                 // numbering and the digit keys stay in step.
                 let hidden_media = match &chunks[at] {
-                    Chunk::Image { style: s, .. } | Chunk::Link(_, _, s) => {
+                    Chunk::Image { style: s, .. } | Chunk::Link(_, _, s) | Chunk::Attach(_, s) => {
                         s.spoiler && !self.reveal_spoilers
                     }
                     _ => false,
@@ -4609,6 +4609,30 @@ mod tests {
             all.iter().any(|l| l.contains("1 of 1")),
             "revealed, the picture is lifted with its caption: {all:#?}"
         );
+    }
+
+    /// #192: the same rule for an uploaded picture, which is a different tag.
+    #[test]
+    fn a_spoilered_attachment_stays_hidden_until_x_reveals_it() {
+        let theme = Theme::truecolor();
+        let mut s = thread_view_with_attachments();
+        s.posts[0].message = "[SPOILER][ATTACH=full]1[/ATTACH][/SPOILER] visible tail".into();
+        s.rebuild_lines(&theme, &UNICODE);
+        let caption = |s: &ThreadViewState| {
+            s.lines
+                .iter()
+                .map(text)
+                .any(|l| l.contains("winver command returns this"))
+        };
+        assert!(!caption(&s), "hidden, the picture shows no caption");
+        assert!(
+            s.lines.iter().map(text).any(|l| l.contains("visible tail")),
+            "the text after it stays"
+        );
+
+        s.reveal_spoilers = true;
+        s.rebuild_lines(&theme, &UNICODE);
+        assert!(caption(&s), "revealed, it is there");
     }
 
     /// #65: a hidden block must not leave `run_start` behind, or the tail
