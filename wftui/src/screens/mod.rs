@@ -1002,6 +1002,16 @@ pub struct AskTurn {
     pub resent_with_history: bool,
 }
 
+/// One `AskTurn` as it was laid out.
+#[derive(Debug, Default)]
+pub struct AskSection {
+    /// The line its answer starts on.
+    pub answer: usize,
+    /// The answer's links in `[n]` order: each answer counts from 1, because
+    /// a digit key opens them (#207).
+    pub links: Vec<String>,
+}
+
 /// Ask the AI — WindowsForum's assistant (`screens/ask.rs`).
 #[derive(Default)]
 pub struct AskAiState {
@@ -1028,8 +1038,8 @@ pub struct AskAiState {
     /// reader scrolls up to look at something.
     pub follow: bool,
     pub lines: Vec<ratatui::text::Line<'static>>,
-    /// Every link in the transcript, in `[n]` order.
-    pub links: Vec<String>,
+    /// Where each question and its answer are in `lines`.
+    pub sections: Vec<AskSection>,
     pub width: u16,
     /// Something changed since the lines were laid out.
     pub dirty: bool,
@@ -3338,7 +3348,11 @@ mod dispatch_tests {
                             state: AskTurnState::Done,
                             ..Default::default()
                         }],
-                        links: vec!["https://windowsforum.com/threads/1/".into()],
+                        view_height: 10,
+                        sections: vec![AskSection {
+                            links: vec!["https://windowsforum.com/threads/1/".into()],
+                            ..Default::default()
+                        }],
                         ..Default::default()
                     })
                 },

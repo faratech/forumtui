@@ -18,7 +18,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
 use super::browse::{RuleWidth, chunk_lines_aligned, wrap_spans, wrap_spans_aligned};
-use super::{Action, AskAiState, AskTurnState, HitMap};
+use super::{Action, AskAiState, AskSection, AskTurnState, HitMap};
 use crate::chrome::{self, Hints};
 use crate::glyph::Glyphs;
 use crate::hit::{Hit, HitPane};
@@ -33,7 +33,7 @@ const PAGE: usize = 10;
 pub fn rebuild_lines(s: &mut AskAiState, theme: &Theme, g: &Glyphs) {
     let width = (s.width as usize).max(8);
     s.lines.clear();
-    s.links.clear();
+    s.sections.clear();
     s.dirty = false;
 
     if s.turns.is_empty() {
@@ -57,6 +57,7 @@ pub fn rebuild_lines(s: &mut AskAiState, theme: &Theme, g: &Glyphs) {
     let you = Style::new().fg(theme.accent).add_modifier(Modifier::BOLD);
     let bot = theme.title();
     for (i, turn) in s.turns.iter().enumerate() {
+        let mut links = Vec::new();
         if i > 0 {
             s.lines.push(Line::default());
         }
@@ -65,12 +66,13 @@ pub fn rebuild_lines(s: &mut AskAiState, theme: &Theme, g: &Glyphs) {
             s.lines.push(Line::from(row));
         }
         s.lines.push(Line::default());
+        let answer = s.lines.len();
         s.lines.push(Line::from(Span::styled("Assistant", bot)));
 
         if !turn.answer.is_empty() {
             let chunks = common::markdown::render(&turn.answer);
             let rule = RuleWidth::of(width.min(40), g);
-            for (line, align) in chunk_lines_aligned(&chunks, &mut s.links, theme, false, rule) {
+            for (line, align) in chunk_lines_aligned(&chunks, &mut links, theme, false, rule) {
                 for row in wrap_spans_aligned(&line, width, align) {
                     s.lines.push(Line::from(row));
                 }
@@ -80,21 +82,21 @@ pub fn rebuild_lines(s: &mut AskAiState, theme: &Theme, g: &Glyphs) {
         let fresh: Vec<_> = turn
             .citations
             .iter()
-            .filter(|(url, _)| !s.links.contains(url))
+            .filter(|(url, _)| !links.contains(url))
             .cloned()
             .collect();
         if !fresh.is_empty() {
             s.lines
                 .push(Line::from(Span::styled("Sources", theme.dim())));
             for (url, title) in fresh {
-                s.links.push(url.clone());
+                links.push(url.clone());
                 let label = if title.is_empty() {
                     url.clone()
                 } else {
                     format!("{title} \u{2014} {url}")
                 };
                 let spans = [
-                    Span::styled(format!("[{}] ", s.links.len()), theme.link()),
+                    Span::styled(format!("[{}] ", links.len()), theme.link()),
                     Span::styled(label, theme.dim()),
                 ];
                 for row in wrap_spans(&spans, width) {
@@ -123,7 +125,22 @@ pub fn rebuild_lines(s: &mut AskAiState, theme: &Theme, g: &Glyphs) {
             }
             _ => {}
         }
+        s.sections.push(AskSection {
+            answer,
+            links,
+        });
     }
+}
+
+/// The links the digit keys open: those of the last answer on screen that
+/// has any.
+fn sources(s: &AskAiState) -> &[String] {
+    let bottom = s.scroll + s.view_height as usize;
+    s.sections
+        .iter()
+        .rev()
+        .find(|x| x.answer < bottom && !x.links.is_empty())
+        .map_or(&[], |x| &x.links)
 }
 
 pub fn render(
@@ -371,7 +388,7 @@ fn browse_key(s: &mut AskAiState, key: KeyEvent) -> Action {
         KeyCode::Char('o') => Action::OpenUrl(format!("{}/pages/ai/", s.site.origin)),
         KeyCode::Char(c @ '1'..='9') => {
             let n = c as usize - '0' as usize;
-            match s.links.get(n - 1) {
+            match sources(s).get(n - 1) {
                 Some(url) => Action::OpenUrl(url.clone()),
                 None => Action::Notice(format!("There is no source [{n}] here.")),
             }
@@ -391,7 +408,7 @@ pub fn hints(s: &AskAiState) -> Hints {
         return Hints::new(&keys, 0);
     }
     let mut keys: Vec<chrome::Hint> = vec![("i", "ask"), ("j/k", "scroll")];
-    if !s.links.is_empty() {
+    if !sources(s).is_empty() {
         keys.push(("1-9", "open source"));
     }
     if s.turns.iter().any(|t| !t.answer.trim().is_empty()) {
@@ -461,7 +478,11 @@ mod tests {
     fn reading_mode_keys_open_sources_copy_and_start_over() {
         let mut s = state();
         s.input_mode = false;
-        s.links = vec!["https://windowsforum.com/threads/1/".into()];
+        s.view_height = 10;
+        s.sections = vec![AskSection {
+            links: vec!["https://windowsforum.com/threads/1/".into()],
+            ..Default::default()
+        }];
         s.turns.push(AskTurn {
             question: "q".into(),
             answer: "**a**".into(),
@@ -487,6 +508,86 @@ mod tests {
         // Esc in the field goes back to reading, never out of the screen.
         assert!(matches!(press(&mut s, KeyCode::Esc), Action::None));
         assert!(!s.input_mode);
+    }
+
+    /// Draw the transcript `w` x `h` and return its rows.
+    fn draw(s: &mut AskAiState, w: u16, h: u16) -> Vec<String> {
+        let mut term =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).expect("terminal");
+        term.draw(|f| {
+            let area = f.area();
+            render(
+                s,
+                f,
+                area,
+                &Theme::truecolor(),
+                &crate::glyph::UNICODE,
+                &mut HitMap::default(),
+            );
+        })
+        .expect("draw");
+        let buf = term.backend().buffer().clone();
+        (0..h)
+            .map(|y| {
+                (0..w)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect::<String>()
+            })
+            .collect()
+    }
+
+    fn answered(n: usize) -> AskTurn {
+        AskTurn {
+            question: format!("question {n}"),
+            answer: format!(
+                "answer {n}: [a](https://example.com/{n}/a) and [b](https://example.com/{n}/b)\n\n\
+                 one\n\ntwo\n\nthree"
+            ),
+            citations: vec![(format!("https://example.com/{n}/c"), String::new())],
+            state: AskTurnState::Done,
+            ..Default::default()
+        }
+    }
+
+    /// #207: the numbers ran on over the whole chat, and a digit key has no
+    /// 10.
+    #[test]
+    fn sources_are_numbered_per_answer_and_open_by_digit() {
+        let mut s = state();
+        s.input_mode = false;
+        s.turns = (1..=5).map(answered).collect();
+        s.dirty = true;
+        let rows = draw(&mut s, 80, 16);
+        assert!(
+            rows.iter().any(|r| r.contains("a [1] and b [2]")),
+            "{rows:#?}"
+        );
+        assert!(
+            rows.iter()
+                .any(|r| r.contains("[3] https://example.com/5/c")),
+            "{rows:#?}"
+        );
+        for (digit, url) in [('1', "5/a"), ('2', "5/b"), ('3', "5/c")] {
+            assert!(
+                matches!(press(&mut s, KeyCode::Char(digit)), Action::OpenUrl(u) if u.ends_with(url)),
+                "{digit}"
+            );
+        }
+        assert!(matches!(
+            press(&mut s, KeyCode::Char('4')),
+            Action::Notice(_)
+        ));
+
+        // Scrolled back, the digits are the ones on screen.
+        for _ in 0..200 {
+            press(&mut s, KeyCode::Up);
+        }
+        let rows = draw(&mut s, 80, 16);
+        assert!(rows.iter().any(|r| r.contains("answer 1:")), "{rows:#?}");
+        assert!(!rows.iter().any(|r| r.contains("answer 2:")), "{rows:#?}");
+        assert!(
+            matches!(press(&mut s, KeyCode::Char('2')), Action::OpenUrl(u) if u.ends_with("1/b"))
+        );
     }
 
     #[test]
