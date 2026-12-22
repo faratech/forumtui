@@ -5023,4 +5023,21 @@ mod tests {
         );
         assert!(client.write_gate.pending_wait() >= Duration::from_secs(29));
     }
+
+    /// #173: a store that cannot be locked is an I/O problem to report, not
+    /// a corrupt file. It used to start the client signed out, silently.
+    #[tokio::test]
+    async fn a_store_that_cannot_be_locked_is_reported_not_treated_as_corrupt() {
+        let _env = EnvGuard::hold("http://127.0.0.1:9", "/tmp/wftui-t-lockdir");
+        let c = logged_in_client("tok-1").await;
+        let store = c.store_path().to_path_buf();
+        let lock = store.with_file_name("token.json.lock");
+        std::fs::remove_file(&lock).unwrap();
+        std::fs::create_dir(&lock).unwrap();
+        match WfApiClient::new().err() {
+            Some(Error::Io(e)) => assert!(e.to_string().contains("token.json.lock"), "{e}"),
+            other => panic!("expected an I/O error, got {other:?}"),
+        }
+        assert!(store.exists(), "the session itself is untouched");
+    }
 }

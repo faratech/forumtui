@@ -346,6 +346,14 @@ impl Drop for StoreLock {
     }
 }
 
+/// Failing to lock a store says nothing about its contents, so this is I/O,
+/// never `Error::TokenStore`: `WfApiClient::with_store` takes that one to
+/// mean an unparseable file and starts signed out (#173).
+fn lock_error(what: &str, lock_path: &Path, e: std::io::Error) -> Error {
+    let message = format!("cannot {what} {}: {e}", lock_path.display());
+    Error::Io(std::io::Error::new(e.kind(), message))
+}
+
 pub(crate) fn lock_store(path: &Path) -> Result<StoreLock> {
     let lock_path = sibling_with_suffix(path, "lock");
     #[allow(unused_mut)]
@@ -360,11 +368,11 @@ pub(crate) fn lock_store(path: &Path) -> Result<StoreLock> {
         .write(true)
         .create(true)
         .open(&lock_path)
-        .map_err(|e| Error::TokenStore(format!("cannot open {}: {e}", lock_path.display())))?;
+        .map_err(|e| lock_error("open", &lock_path, e))?;
     #[cfg(unix)]
     restrict_permissions(&lock_path);
     file.lock_exclusive()
-        .map_err(|e| Error::TokenStore(format!("cannot lock {}: {e}", lock_path.display())))?;
+        .map_err(|e| lock_error("lock", &lock_path, e))?;
     Ok(StoreLock { file })
 }
 
@@ -385,7 +393,7 @@ pub(crate) fn try_lock_store(path: &Path) -> Result<Option<StoreLock>> {
         .write(true)
         .create(true)
         .open(&lock_path)
-        .map_err(|e| Error::TokenStore(format!("cannot open {}: {e}", lock_path.display())))?;
+        .map_err(|e| lock_error("open", &lock_path, e))?;
     #[cfg(unix)]
     restrict_permissions(&lock_path);
     match file.try_lock_exclusive() {
@@ -393,10 +401,7 @@ pub(crate) fn try_lock_store(path: &Path) -> Result<Option<StoreLock>> {
         // `lock_contended_error` is EWOULDBLOCK on Unix and
         // ERROR_LOCK_VIOLATION on Windows; only the OS code is comparable.
         Err(e) if e.raw_os_error() == fs2::lock_contended_error().raw_os_error() => Ok(None),
-        Err(e) => Err(Error::TokenStore(format!(
-            "cannot lock {}: {e}",
-            lock_path.display()
-        ))),
+        Err(e) => Err(lock_error("lock", &lock_path, e)),
     }
 }
 
