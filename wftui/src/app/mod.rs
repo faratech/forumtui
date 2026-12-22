@@ -532,7 +532,7 @@ pub enum Msg {
     #[cfg_attr(not(feature = "images"), allow(dead_code))]
     ImageLoaded {
         key: String,
-        result: Result<crate::images::Loaded, String>,
+        result: Result<crate::images::Loaded, crate::images::LoadError>,
     },
     /// A like or a vote came back. XF toggles both, so the reply's
     /// insert-vs-delete is what decides the wording, and the ♡/▲ footer is
@@ -1388,6 +1388,9 @@ impl App {
                 dirty = true;
             }
             if self.preview_settled() {
+                dirty = true;
+            }
+            if self.images.retry_due(std::time::Instant::now()) {
                 dirty = true;
             }
             let step = self.animation_step();

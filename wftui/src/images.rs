@@ -33,6 +33,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -795,6 +796,50 @@ pub fn tier_of(p: ratatui_image::picker::ProtocolType) -> Tier {
     }
 }
 
+/// Why an image could not be loaded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadError {
+    pub message: String,
+    /// The host asked for a pause, so the failure is one that passes.
+    pub retry_after: Option<Duration>,
+}
+
+impl LoadError {
+    #[cfg_attr(not(feature = "images"), allow(dead_code))]
+    fn of(error: &common::error::Error) -> Self {
+        let retry_after = match error {
+            common::error::Error::RateLimited { retry_after } => {
+                Some(retry_after.unwrap_or(RATE_LIMIT_WAIT))
+            }
+            _ => None,
+        };
+        Self {
+            message: error.to_string(),
+            retry_after,
+        }
+    }
+}
+
+/// The shortest wait before a rate-limited image is asked for again. A host
+/// may name none, or a few seconds, and mean every request.
+const RATE_LIMIT_WAIT: Duration =
+    Duration::from_secs(common::config::DEFAULT_RATE_LIMIT_RETRY_SECS);
+
+struct Failure {
+    message: String,
+    /// When to ask again; never by itself for anything but a rate limit.
+    retry_at: Option<Instant>,
+}
+
+impl<T: Into<String>> From<T> for LoadError {
+    fn from(message: T) -> Self {
+        Self {
+            message: message.into(),
+            retry_after: None,
+        }
+    }
+}
+
 /// The app's graphics runtime: the detected policy, the decoded-protocol LRU,
 /// the in-flight/failed sets that keep a missing thumbnail from becoming a
 /// fetch storm, and the disk cache.
@@ -810,8 +855,9 @@ pub struct Images {
     queued: VecDeque<Pending>,
     /// Store key → why it failed, remembered so a dead thumbnail is fetched
     /// once per session, not once per frame. The viewer's error pane reads
-    /// the message back (#60).
-    failed: HashMap<String, String>,
+    /// the message back (#60). A rate limit passes, so those come out again
+    /// in `retry_due` (#229).
+    failed: HashMap<String, Failure>,
     /// Source pixel size per image key, learned when a load finishes. Grows
     /// only; captions read it for their `W×H` segment.
     sizes: Sizes,
@@ -1068,7 +1114,8 @@ impl Images {
                     && pending.rows == request.rect.height
                     && pending.full == request.full
             });
-        (loading, self.failed.get(&key).cloned())
+        let failure = self.failed.get(&key).map(|f| f.message.clone());
+        (loading, failure)
     }
 
     /// Forget every size variant's failure for `source`, so the next
@@ -1076,9 +1123,19 @@ impl Images {
     pub fn retry_source(&mut self, source: &str) {
         self.failed.retain(|k, _| source_of(k) != source);
     }
+
+    /// Forget the rate-limited loads whose wait is over. True when there were
+    /// any: a frame is due, and it asks for those still on screen.
+    pub fn retry_due(&mut self, now: Instant) -> bool {
+        let before = self.failed.len();
+        self.failed
+            .retain(|_, failure| failure.retry_at.is_none_or(|at| at > now));
+        self.failed.len() < before
+    }
+
     /// A background load finished (or failed). A failure is remembered so a
     /// dead thumbnail is fetched once per session, not once per frame.
-    pub fn on_loaded(&mut self, key: String, result: Result<Loaded, String>) {
+    pub fn on_loaded(&mut self, key: String, result: Result<Loaded, LoadError>) {
         self.inflight.remove(&key);
         match result {
             Ok(loaded) => {
@@ -1093,8 +1150,12 @@ impl Images {
                 }
             }
             Err(e) => {
-                tracing::warn!("image load failed ({key}): {e}");
-                self.failed.insert(key, e);
+                tracing::warn!("image load failed ({key}): {}", e.message);
+                let retry_at = e
+                    .retry_after
+                    .map(|wait| Instant::now() + wait.max(RATE_LIMIT_WAIT));
+                let message = e.message;
+                self.failed.insert(key, Failure { message, retry_at });
             }
         }
     }
@@ -1147,7 +1208,7 @@ pub async fn load(
     pending: &Pending,
     permit: tokio::sync::OwnedSemaphorePermit,
     logo: Option<Arc<[u8]>>,
-) -> Result<Loaded, String> {
+) -> Result<Loaded, LoadError> {
     // Only public bytes persist between forum sessions. A URL-only API cache
     // would let a second signed-in account bypass its own permission check;
     // ignore even legacy unscoped entries for the exact bearer-auth boundary.
@@ -1189,7 +1250,7 @@ pub async fn load(
                 },
             )
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| LoadError::of(&e))?;
         (fetched, Source::Network)
     };
     let (cols, rows) = (pending.cols, pending.rows);
@@ -1208,6 +1269,7 @@ pub async fn load(
     })
     .await
     .map_err(|e| e.to_string())?
+    .map_err(LoadError::from)
 }
 
 #[cfg(not(feature = "images"))]
@@ -1216,8 +1278,8 @@ pub async fn load(
     _disk: &DiskCache,
     _picker: (),
     _pending: &Pending,
-) -> Result<Loaded, String> {
-    Err("built without the `images` feature".to_string())
+) -> Result<Loaded, LoadError> {
+    Err("built without the `images` feature".into())
 }
 
 #[cfg(test)]
@@ -1700,6 +1762,59 @@ mod tests {
             third.is_empty(),
             "a failed image must not be retried every frame"
         );
+    }
+
+    /// #229: a rate limit passes, so the image is asked for again then. Until
+    /// then, and for any other failure, it stays a placeholder.
+    #[test]
+    fn an_image_that_was_rate_limited_is_asked_for_again() {
+        let mut images = Images::text_only();
+        images.policy.tier = Tier::Halfblocks;
+        let requests: Vec<_> = ["limited", "dead"]
+            .map(|name| Request {
+                key: format!("https://wf/{name}.png"),
+                rect: Rect::new(0, 0, 8, 4),
+                full: false,
+            })
+            .into();
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 10)).unwrap();
+        let mut asked = |images: &mut Images| {
+            let mut keys = Vec::new();
+            terminal
+                .draw(|f| keys = images.paint(f, &requests))
+                .unwrap();
+            keys.into_iter().map(|p| p.key).collect::<Vec<_>>()
+        };
+        assert_eq!(asked(&mut images).len(), 2);
+        let limited = LoadError {
+            message: "rate limited".into(),
+            retry_after: Some(Duration::from_secs(60)),
+        };
+        images.on_loaded(requests[0].store_key(), Err(limited));
+        images.on_loaded(requests[1].store_key(), Err("http 404".into()));
+
+        let start = Instant::now();
+        assert!(!images.retry_due(start + Duration::from_secs(50)));
+        assert!(asked(&mut images).is_empty(), "still waiting");
+        assert!(images.retry_due(start + Duration::from_secs(70)));
+        assert_eq!(asked(&mut images), ["https://wf/limited.png"]);
+        assert!(!images.retry_due(start + Duration::from_secs(80)), "once");
+    }
+
+    /// #229: a host that names no wait, or none to speak of, is not asked
+    /// again on every tick.
+    #[test]
+    fn a_rate_limited_image_waits_at_least_the_shortest_time() {
+        let mut images = Images::text_only();
+        let limited = LoadError {
+            message: "rate limited".into(),
+            retry_after: Some(Duration::ZERO),
+        };
+        images.on_loaded("8x4|https://wf/a.png".into(), Err(limited));
+        let start = Instant::now();
+        assert!(!images.retry_due(start + Duration::from_secs(20)));
+        assert!(images.retry_due(start + Duration::from_secs(31)));
     }
 
     #[cfg(feature = "images")]
@@ -2470,7 +2585,7 @@ mod tests {
         let mut jobs = tokio::task::JoinSet::new();
         let start =
             |pending: Vec<Pending>,
-             jobs: &mut tokio::task::JoinSet<(String, Result<Loaded, String>)>| {
+             jobs: &mut tokio::task::JoinSet<(String, Result<Loaded, LoadError>)>| {
                 for pending in pending {
                     let (client, disk, picker, slots) =
                         (client.clone(), disk.clone(), picker.clone(), slots.clone());
