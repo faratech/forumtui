@@ -220,6 +220,8 @@ impl Store {
             return Ok(false);
         }
         let _lock = lock_store(&self.path)?;
+        // First: it must not depend on the store being readable (#174).
+        self.remove_orphan_temps();
         let current = match std::fs::read(&self.path) {
             Ok(bytes) => match serde_json::from_slice::<TokenSet>(&bytes) {
                 Ok(current) => current,
@@ -236,7 +238,6 @@ impl Store {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
             Err(e) => return Err(e.into()),
         };
-        self.remove_orphan_temps();
         if &current != expected {
             return Ok(false);
         }
@@ -487,6 +488,26 @@ mod tests {
     }
 
     /// Sign-out compares the store against its snapshot before erasing.
+    /// #174: the sweep of orphaned temp files, each of which can hold a whole
+    /// grant, must not depend on the store itself being readable.
+    #[test]
+    fn sign_out_with_an_unparseable_store_still_sweeps_orphan_temps() {
+        let dir =
+            std::env::temp_dir().join(format!("wftui-token-corrupt-temps-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::with_path(dir.join("token.json"));
+        std::fs::write(dir.join("token.json"), b"{ not json").unwrap();
+        let orphan = dir.join("token.json.tmp.4242.0");
+        std::fs::write(&orphan, b"a grant").unwrap();
+        assert!(!store.erase_if_matches(&sample()).unwrap());
+        assert!(
+            !orphan.exists(),
+            "an orphan holding a grant was left behind"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A store that became unparseable mid-run (a hand edit, a torn disk)
     /// returned the parse error, and `take_tokens` then put the grant back
     /// and revoked nothing. An unparseable store holds no sibling's grant to
