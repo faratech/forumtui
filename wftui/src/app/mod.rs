@@ -16906,6 +16906,37 @@ mod tests {
         println!("warmed 70k-line composer frame: {:?}", start.elapsed() / 20);
     }
 
+    /// One key press in a large draft, with the preview beside it.
+    #[test]
+    #[ignore = "manual release-mode frame benchmark"]
+    fn benchmark_key_press_in_a_large_draft() {
+        for (width, layout) in [(130, "with preview"), (100, "editor only")] {
+            for lines in [500, 5_000, 70_000] {
+                let mut app = test_app();
+                app.screens.push(Screen::Compose(screens::ComposeState {
+                    target: Some(ComposeTarget::ThreadReply {
+                        thread_id: 7,
+                        thread_title: "benchmark".into(),
+                    }),
+                    body: "a [B]log[/B] line with details to read.\n".repeat(lines),
+                    ..Default::default()
+                }));
+                let mut terminal =
+                    ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 40)).unwrap();
+                terminal.draw(|frame| app.draw(frame)).unwrap();
+                let start = std::time::Instant::now();
+                for _ in 0..5 {
+                    app.handle_key(KeyEvent::from(KeyCode::Char('x')));
+                    terminal.draw(|frame| app.draw(frame)).unwrap();
+                }
+                println!(
+                    "key press, {lines} lines, {layout}: {:?}",
+                    start.elapsed() / 5
+                );
+            }
+        }
+    }
+
     /// Same body as `benchmark_large_composer_frames`, but it times the FIRST
     /// draw — the cold wrap the reader waits on after a giant paste, which
     /// the warmed benchmark above deliberately amortises away.

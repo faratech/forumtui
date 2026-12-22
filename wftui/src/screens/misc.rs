@@ -7,6 +7,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{List, ListItem, Paragraph, Wrap};
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 use common::bbcode;
@@ -1472,6 +1473,8 @@ pub struct PreviewCache {
     built: bool,
     src: String,
     width: u16,
+    /// Rows of the pane the build filled; it stops there (#188).
+    rows: u16,
     policy: images::Policy,
     /// The store's `sizes` length the build saw. It only grows, so a change
     /// means a caption can now show its `W×H`.
@@ -1500,9 +1503,16 @@ impl PreviewCache {
     const EDIT_SETTLE: std::time::Duration = std::time::Duration::from_millis(500);
 
     /// True when nothing the layout depends on has changed since the build.
-    fn is_fresh(&self, src: &str, width: u16, policy: images::Policy, sizes_len: usize) -> bool {
+    fn is_fresh(
+        &self,
+        src: &str,
+        (width, rows): (u16, u16),
+        policy: images::Policy,
+        sizes_len: usize,
+    ) -> bool {
         self.built
             && self.width == width
+            && self.rows == rows
             && self.policy == policy
             && self.sizes_len == sizes_len
             && self.src == src
@@ -1611,6 +1621,9 @@ fn resolve_image(
 /// Reserving the rows here (rather than drawing over whatever follows) is
 /// what keeps the text after an image from ending up underneath it — the same
 /// contract `ThreadViewState::rebuild_lines` keeps for post attachments.
+///
+/// Only as far as the pane goes: this runs on every key, and laying out the
+/// whole of a long draft made each one wait for rows nobody sees (#188).
 #[allow(clippy::too_many_arguments)]
 fn build_preview(
     body: &str,
@@ -1618,11 +1631,12 @@ fn build_preview(
     attachments: &[Attachment],
     theme: &Theme,
     g: &Glyphs,
-    width: u16,
+    (width, rows): (u16, u16),
     policy: images::Policy,
     sizes: &images::Sizes,
 ) -> (Vec<Line<'static>>, Vec<images::Slot>) {
     let w = width.max(1);
+    let pane = rows as usize;
     let chunks = bbcode::render_at(body, origin);
     let mut lines: Vec<Line<'static>> = Vec::new();
     let mut slots: Vec<images::Slot> = Vec::new();
@@ -1636,7 +1650,10 @@ fn build_preview(
         else {
             continue;
         };
-        push_wrapped(&mut lines, &chunks[run_start..i], &mut links, theme, w);
+        let run = &chunks[run_start..i];
+        if push_wrapped(&mut lines, run, &mut links, theme, w, pane) {
+            return (lines, slots);
+        }
         run_start = i + 1;
 
         let px = img.px.or_else(|| sizes.get(&img.key).copied());
@@ -1662,11 +1679,32 @@ fn build_preview(
             lines.push(Line::from(Span::raw("")));
         }
     }
-    push_wrapped(&mut lines, &chunks[run_start..], &mut links, theme, w);
+    push_wrapped(&mut lines, &chunks[run_start..], &mut links, theme, w, pane);
     (lines, slots)
 }
 
-/// Render one run of chunks into the preview's line list, pre-wrapped.
+/// `chunks` up to the end of their `rows`-th line. A line fills at least one
+/// row, so nothing after that can show in a pane of `rows`.
+fn first_lines(chunks: &[bbcode::Chunk], rows: usize) -> Cow<'_, [bbcode::Chunk]> {
+    let mut left = rows;
+    for (i, chunk) in chunks.iter().enumerate() {
+        let bbcode::Chunk::Text(text, style) = chunk else {
+            continue;
+        };
+        match text.match_indices('\n').nth(left.saturating_sub(1)) {
+            Some((end, _)) => {
+                let mut first = chunks[..i].to_vec();
+                first.push(bbcode::Chunk::Text(text[..end].to_string(), style.clone()));
+                return Cow::Owned(first);
+            }
+            None => left -= text.matches('\n').count(),
+        }
+    }
+    Cow::Borrowed(chunks)
+}
+
+/// Render one run of chunks into the preview's line list, pre-wrapped, as
+/// far as `pane` rows go. True when the pane is full.
 ///
 /// Pre-wrapped rather than left to `Paragraph`'s own `Wrap`: a widget-level
 /// wrap would fold a long line into rows the slot arithmetic above knows
@@ -1677,14 +1715,25 @@ fn push_wrapped(
     links: &mut Vec<String>,
     theme: &Theme,
     width: u16,
-) {
+    pane: usize,
+) -> bool {
+    if out.len() >= pane {
+        return true;
+    }
+    // A cut run fills the pane even where its last rows are empty, which
+    // `chunk_lines` leaves out.
+    let run = first_lines(chunks, pane - out.len());
     // The preview shows the post's DEFAULT render: spoilers hidden, as
     // every reader will first see them (#621).
-    for logical in chunk_lines(chunks, links, theme, false) {
+    for logical in chunk_lines(&run, links, theme, false) {
         for wrapped in wrap_spans(&logical, width as usize) {
             out.push(Line::from(wrapped));
         }
+        if out.len() >= pane {
+            return true;
+        }
     }
+    matches!(run, Cow::Owned(_))
 }
 
 /// The `Preview` panel: renders the draft through the same
@@ -1721,10 +1770,12 @@ fn draw_preview_panel(
     f.render_widget(Paragraph::new(note), chunks[0]);
     let body = chunks[2];
 
-    if !s
-        .preview_cache
-        .is_fresh(&s.body, body.width, s.images, s.image_sizes.len())
-    {
+    if !s.preview_cache.is_fresh(
+        &s.body,
+        (body.width, body.height),
+        s.images,
+        s.image_sizes.len(),
+    ) {
         // Restart the settle timer before folding the new text into `src`
         // below — this is the only place that changes `src`, so it is the
         // only place that can tell an actual edit from a resize/tier/size
@@ -1736,13 +1787,14 @@ fn draw_preview_panel(
             &s.attachments,
             theme,
             g,
-            body.width,
+            (body.width, body.height),
             s.images,
             &s.image_sizes,
         );
         s.preview_cache.built = true;
         s.preview_cache.src = s.body.clone();
         s.preview_cache.width = body.width;
+        s.preview_cache.rows = body.height;
         s.preview_cache.policy = s.images;
         s.preview_cache.sizes_len = s.image_sizes.len();
         s.preview_cache.lines = lines;
@@ -4740,6 +4792,72 @@ mod tests {
         );
     }
 
+    /// #188: the preview is laid out again on every key, so it stops where
+    /// the pane does. What it shows is the same.
+    #[test]
+    fn the_preview_lays_out_no_more_than_the_pane_shows() {
+        let theme = Theme::truecolor();
+        let body = format!(
+            "one [b]bold[/b] line\n\n\n[HR]\n{}\n[IMG]https://cdn.example/a.png[/IMG]\n\
+             [LIST]\n[*]a\n[*]b\n[/LIST]\n[QUOTE=\"Bob\"]said\n\nthis[/QUOTE]\n{}",
+            "words that wrap ".repeat(20),
+            "tail\n".repeat(5_000),
+        );
+        let layout = |rows: u16| {
+            let sizes = images::Sizes::default();
+            let (lines, _) = build_preview(
+                &body,
+                "https://windowsforum.com",
+                &[],
+                &theme,
+                &UNICODE,
+                (46, rows),
+                halfblocks(),
+                &sizes,
+            );
+            lines
+        };
+        let whole = layout(u16::MAX);
+        assert!(whole.len() > 5_000);
+        for rows in 1..60u16 {
+            let shown = layout(rows);
+            // A picture is laid out in one piece, and so is a wrapped line.
+            assert!(shown.len() < rows as usize + 30, "{rows}: {}", shown.len());
+            let n = shown.len().min(rows as usize);
+            assert_eq!(shown[..n], whole[..n], "{rows} rows");
+            assert!(
+                whole[n..rows as usize]
+                    .iter()
+                    .all(|l| l.spans.iter().all(|s| s.content.trim().is_empty())),
+                "{rows} rows: something is missing"
+            );
+        }
+
+        // A pane that grows gets its new rows without an edit.
+        let mut s = ComposeState {
+            preview: true,
+            body: "tail\n".repeat(5_000),
+            ..sample_reply()
+        };
+        let mut tails = |height: u16| {
+            render_rows(80, height, |f, area| {
+                render_compose(
+                    &mut s,
+                    f,
+                    area,
+                    &theme,
+                    &UNICODE,
+                    &mut crate::hit::HitMap::default(),
+                )
+            })
+            .iter()
+            .filter(|row| row.contains("tail"))
+            .count()
+        };
+        let small = tails(20);
+        assert_eq!(tails(35), small + 15);
+    }
+
     #[test]
     fn typing_around_an_image_neither_re_scans_it_nor_asks_for_it_again() {
         let theme = Theme::truecolor();
@@ -4769,21 +4887,17 @@ mod tests {
         assert_eq!(s.image_requests.len(), 1);
 
         // Same draft, same pane, same tier: the next frame reuses the build.
-        assert!(s.preview_cache.is_fresh(
-            &s.body,
-            s.preview_cache.width,
-            s.images,
-            s.image_sizes.len()
-        ));
+        let pane = (s.preview_cache.width, s.preview_cache.rows);
+        assert!(
+            s.preview_cache
+                .is_fresh(&s.body, pane, s.images, s.image_sizes.len())
+        );
 
         // One more character: the layout is rebuilt, the URL is not re-asked
         // (and, being already `requested`, keeps painting with no wait).
         s.body.push('!');
         draw(&mut s, &theme);
-        assert!(
-            !s.preview_cache
-                .is_fresh("", s.preview_cache.width, s.images, 0)
-        );
+        assert!(!s.preview_cache.is_fresh("", pane, s.images, 0));
         assert!(
             s.preview_cache.requested.contains(url),
             "a keystroke re-requested an image already in flight"
