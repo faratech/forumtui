@@ -378,9 +378,10 @@ pub fn read_batch(rx: &Receiver<Input>, timeout: Duration) -> Vec<Input> {
 pub const READER_THREAD: &str = "wftui-reader";
 
 /// Whether a panic on `thread` ends the UI, and so owns the terminal
-/// restore: every thread but the reader's.
+/// restore. Only the main thread's does: the loop runs there, the reader is
+/// respawned, and the runtime catches a panic on any of its own (#211).
 pub fn panic_ends_ui(thread: Option<&str>) -> bool {
-    thread != Some(READER_THREAD)
+    thread == Some("main")
 }
 
 /// True if this key press should terminate the app from anywhere
@@ -439,13 +440,15 @@ mod tests {
         drop(tx);
     }
 
-    /// Only the reader's own panic is recoverable in place; any other
-    /// thread's still restores the terminal (hard rule 4).
+    /// The UI runs on the main thread, so only a panic there ends it (hard
+    /// rule 4). The loop respawns the reader, the runtime catches a panic on
+    /// its workers, and the app goes on drawing (#211).
     #[test]
-    fn only_the_readers_panic_leaves_the_terminal_to_the_ui() {
-        assert!(!panic_ends_ui(Some(READER_THREAD)));
+    fn only_a_panic_on_the_main_thread_restores_the_terminal() {
         assert!(panic_ends_ui(Some("main")));
-        assert!(panic_ends_ui(None));
+        assert!(!panic_ends_ui(Some(READER_THREAD)));
+        assert!(!panic_ends_ui(Some("tokio-rt-worker")));
+        assert!(!panic_ends_ui(None));
     }
 
     /// `ESC O` (SS3) is framed as a fixed three bytes. A non-ASCII third
