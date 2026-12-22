@@ -316,7 +316,7 @@ checksum = "3d7b894f5411737b7867f4827955924d7c254fc9f4d91a6aad6b097804b1018b"
 
 [[package]]
 name = "common"
-version = "0.0.8"
+version = "0.0.9"
 dependencies = [
  "async-trait",
  "base64ct",
@@ -3358,7 +3358,7 @@ dependencies = [
 
 [[package]]
 name = "wftui"
-version = "0.0.8"
+version = "0.0.9"
 dependencies = [
  "async-trait",
  "common",
