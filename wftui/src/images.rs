@@ -1168,7 +1168,15 @@ pub async fn load(
                 .to_vec(),
             Source::Logo,
         )
-    } else if let Some(cached) = cacheable.then(|| disk.get(&pending.key)).flatten() {
+    } else if let Some(cached) = match cacheable {
+        true => {
+            let (disk, key) = (disk.clone(), pending.key.clone());
+            tokio::task::spawn_blocking(move || disk.get(&key))
+                .await
+                .map_err(|e| e.to_string())?
+        }
+        false => None,
+    } {
         (cached, Source::Disk)
     } else {
         let fetched = client
@@ -1185,19 +1193,21 @@ pub async fn load(
         (fetched, Source::Network)
     };
     let (cols, rows) = (pending.cols, pending.rows);
-    let (decoded, bytes) = tokio::task::spawn_blocking(move || {
+    let (disk, key) = (disk.clone(), pending.key.clone());
+    // Storing syncs the file and walks the whole cache folder, so it stays on
+    // the blocking thread with the decoder (#220).
+    tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let decoded = decode(&picker, &bytes, cols, rows);
-        (decoded, bytes)
+        match (&decoded, source) {
+            (Ok(_), Source::Network) if cacheable => disk.put(&key, &bytes),
+            (Err(_), Source::Disk) => disk.remove(&key),
+            _ => {}
+        }
+        decoded
     })
     .await
-    .map_err(|e| e.to_string())?;
-    match (&decoded, source) {
-        (Ok(_), Source::Network) if cacheable => disk.put(&pending.key, &bytes),
-        (Err(_), Source::Disk) => disk.remove(&pending.key),
-        _ => {}
-    }
-    decoded
+    .map_err(|e| e.to_string())?
 }
 
 #[cfg(not(feature = "images"))]
@@ -2367,6 +2377,55 @@ mod tests {
         );
     }
 
+    /// #220: the runtime's threads are for the network, and reading the cache
+    /// is disk work. The entry is a pipe here, so it is as slow as a disk
+    /// can be, and the timer beside it still has to run.
+    #[cfg(all(feature = "images", unix))]
+    #[tokio::test]
+    async fn the_image_cache_is_read_on_a_blocking_thread() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::time::{Duration, Instant};
+        let dir = std::env::temp_dir().join(format!("wftui-slow-cache-{}", std::process::id()));
+        let disk = DiskCache::with_dir(dir.join("cache"), DISK_CAP_BYTES);
+        std::fs::create_dir_all(disk.dir()).unwrap();
+        let client = common::api::WfApiClient::with_store(
+            common::token::Store::with_path(dir.join("token.json")),
+            "http://127.0.0.1:9",
+            "fixture-client",
+        )
+        .unwrap();
+        let request = Pending {
+            key: "http://127.0.0.1:9/data/a.png".into(),
+            cols: 10,
+            rows: 4,
+            full: false,
+        };
+        let entry = disk.path_for(&request.key);
+        let name = std::ffi::CString::new(entry.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(600));
+            std::fs::write(&entry, include_bytes!("../assets/wf-logo.png")).unwrap();
+        });
+        let permits = Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = permits.acquire_owned().await.unwrap();
+        let picker = ratatui_image::picker::Picker::halfblocks();
+        let start = Instant::now();
+        let (loaded, timer) = tokio::join!(
+            load(&client, &disk, picker, &request, permit, None),
+            async {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                start.elapsed()
+            }
+        );
+        writer.join().unwrap();
+        assert!(loaded.is_ok(), "{:?}", loaded.err());
+        assert!(
+            timer < Duration::from_millis(400),
+            "a 20 ms timer took {timer:?}: the read held the runtime"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
     #[cfg(feature = "images")]
     #[tokio::test]
     async fn delayed_image_loads_give_the_current_viewer_the_next_slot_and_share_bytes() {
