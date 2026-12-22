@@ -75,7 +75,7 @@ jobs:
   # The Linux job never sees the code behind `cfg(windows)`, so a mistake in
   # it used to surface only when a release was tagged.
   windows:
-    name: Clippy (Windows)
+    name: Clippy / Clipboard (Windows)
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
@@ -100,3 +100,8 @@ jobs:
 
       - name: Clippy (Terminal for XenForo)
         run: cargo clippy -p wftui --no-default-features --features images --all-targets --release -- -D warnings
+
+      # The one Windows path that only a real Windows can check: PowerShell
+      # both writes and reads the clipboard.
+      - name: Clipboard round trip
+        run: cargo test -p common --release --lib a_copy_reaches_the_windows_clipboard -- --ignored

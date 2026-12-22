@@ -905,7 +905,8 @@ struct SystemClipboard {
     /// the person typing.
     remote: bool,
     read: fn() -> Option<String>,
-    write: fn(&str),
+    /// Whether a program here took the text.
+    write: fn(&str) -> bool,
 }
 
 /// What the programs behind `SystemClipboard` are doing. They can take as
@@ -915,6 +916,9 @@ struct ClipboardWork {
     /// The last job. Each waits for the one before it, so two quick copies
     /// end with the second and a paste sees the copy before it.
     last: Option<tokio::task::JoinHandle<()>>,
+    /// The last copy made here did not reach the system clipboard. Shared
+    /// with the jobs: only they know, and the next one has to.
+    refused: Arc<std::sync::atomic::AtomicBool>,
     /// A `^Y` is waiting for its text. Keys typed meanwhile wait behind it:
     /// a `^S` right after it must not send the post without the text.
     pasting: bool,
@@ -10354,7 +10358,7 @@ mod tests {
             system_clipboard: SystemClipboard {
                 remote: true,
                 read: || None,
-                write: |_| {},
+                write: |_| true,
             },
             clipboard_work: ClipboardWork::default(),
             last_click_instant: None,
@@ -16950,6 +16954,22 @@ mod tests {
         );
     }
 
+    /// #228: when no program here took the client's copy, the system clipboard
+    /// still holds what another program put there. That is not what was
+    /// copied last.
+    #[tokio::test]
+    async fn paste_takes_the_copy_made_here_when_the_system_did_not() {
+        for (taken, want) in [(false, "copied here"), (true, "from another program")] {
+            let read = || Some("from another program".into());
+            let mut app = paste_app(false, read, "");
+            app.system_clipboard.write = if taken { |_| true } else { |_| false };
+            app.copy_text("copied here");
+            app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL));
+            take_messages(&mut app, Duration::from_millis(300)).await;
+            assert_eq!(compose_body(&app), want, "taken by the system: {taken}");
+        }
+    }
+
     /// #219: a clipboard program that takes its time does not stop the app,
     /// and keys typed meanwhile keep their order: a `^S` right after `^Y`
     /// must not send the post without the pasted text.
@@ -16977,7 +16997,10 @@ mod tests {
         assert_eq!(compose_body(&app), "pasted ab");
 
         // Copying does not wait for the program either.
-        app.system_clipboard.write = |_| std::thread::sleep(Duration::from_millis(600));
+        app.system_clipboard.write = |_| {
+            std::thread::sleep(Duration::from_millis(600));
+            true
+        };
         let at = std::time::Instant::now();
         app.copy_text("copied");
         assert!(
@@ -17001,6 +17024,7 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(300));
             }
             *HELD.lock().unwrap() = text.into();
+            true
         };
         app.copy_text("first");
         app.copy_text("second");

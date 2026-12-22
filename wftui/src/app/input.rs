@@ -3,6 +3,8 @@
 //! Split out of `app.rs` (#714). A continuation `impl App` block, so no
 //! type, signature or call site changed.
 
+use std::sync::atomic::Ordering;
+
 use super::*;
 
 impl App {
@@ -199,14 +201,17 @@ impl App {
         self.clipboard = text.to_string();
         let write = self.system_clipboard.write;
         let text = text.to_string();
+        let refused = self.clipboard_work.refused.clone();
         self.after_clipboard_work(async move {
-            let _ = tokio::task::spawn_blocking(move || write(&text)).await;
+            let taken = tokio::task::spawn_blocking(move || write(&text)).await;
+            refused.store(!taken.unwrap_or(false), Ordering::Relaxed);
         });
     }
 
     /// `^Y`. In a local session that is what was copied last, in any program
     /// (#215). Over SSH the programs here reach the server's clipboard, so
-    /// the client's own copy goes first.
+    /// the client's own copy goes first. It also does when the system did not
+    /// take it: what is there then is older, and another program's (#228).
     pub(super) fn paste_from_clipboard(&mut self) {
         if self.system_clipboard.remote && !self.clipboard.is_empty() {
             self.handle_paste(self.clipboard.clone());
@@ -216,8 +221,12 @@ impl App {
         self.set_hint("Reading the clipboard…");
         let read = self.system_clipboard.read;
         let tx = self.tx.clone();
+        let refused = self.clipboard_work.refused.clone();
         self.after_clipboard_work(async move {
-            let text = tokio::task::spawn_blocking(read).await.ok().flatten();
+            let text = match refused.load(Ordering::Relaxed) {
+                true => None,
+                false => tokio::task::spawn_blocking(read).await.ok().flatten(),
+            };
             tx.send(Msg::ClipboardRead(text)).ok();
         });
     }

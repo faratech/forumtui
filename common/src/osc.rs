@@ -245,28 +245,49 @@ fn run_tool(command: &mut Command, input: Option<&str>, limit: Duration) -> Opti
 }
 
 /// Copy text to system clipboard (Wayland wl-copy, X11 xclip/xsel, macOS
-/// pbcopy, tmux buffer). Waits for the programs, each up to `TOOL_LIMIT`:
-/// not for the event loop.
-pub fn copy_to_system_clipboard(value: &str) {
+/// pbcopy, Windows PowerShell, tmux buffer). Waits for the programs, each up
+/// to `TOOL_LIMIT`: not for the event loop.
+///
+/// False when `read_from_system_clipboard` would not find the text: no
+/// program took it, or only tmux did and a desktop's clipboard, which is
+/// read first, still holds something else (#228).
+pub fn copy_to_system_clipboard(value: &str) -> bool {
     let copy = |program: &str, args: &[&str]| {
         run_tool(Command::new(program).args(args), Some(value), TOOL_LIMIT).is_some()
     };
-    if detect_multiplexer() == Multiplexer::Tmux {
-        copy("tmux", &["load-buffer", "-w", "-"]);
-    }
+    let tmux =
+        detect_multiplexer() == Multiplexer::Tmux && copy("tmux", &["load-buffer", "-w", "-"]);
+    let mut desktop = None;
     if cfg!(target_os = "macos") {
-        copy("pbcopy", &[]);
+        desktop = Some(copy("pbcopy", &[]));
     }
     if cfg!(target_os = "linux") {
         if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-            copy("wl-copy", &[]);
+            desktop = Some(copy("wl-copy", &[]));
         }
         // A present but failing xclip (no X, a Wayland-only session) must not
         // keep xsel from being tried (#648).
-        if std::env::var_os("DISPLAY").is_some() && !copy("xclip", &["-selection", "clipboard"]) {
-            copy("xsel", &["--clipboard", "--input"]);
+        if std::env::var_os("DISPLAY").is_some() {
+            let x11 = copy("xclip", &["-selection", "clipboard"])
+                || copy("xsel", &["--clipboard", "--input"]);
+            desktop = Some(x11 || desktop == Some(true));
         }
     }
+    if cfg!(windows) {
+        // Not every Windows terminal passes OSC 52 on, and none gets a copy
+        // over its size limit. The text goes in as UTF-8 through a reader of
+        // our own: the console's input code page is shared with this client.
+        desktop = Some(copy(
+            "powershell",
+            &[
+                "-NoProfile",
+                "-Command",
+                "$in = New-Object IO.StreamReader([Console]::OpenStandardInput()); \
+                 Set-Clipboard -Value $in.ReadToEnd()",
+            ],
+        ));
+    }
+    desktop.unwrap_or(tmux)
 }
 
 /// Read text from system clipboard if available. Waits for the programs, each
@@ -384,6 +405,20 @@ mod tests {
             payload.starts_with("https://x.test/ab\x1b\\clickme"),
             "{h:?}"
         );
+    }
+
+    /// #228: what the client copies on Windows can be read back, by it and by
+    /// any other program. Ignored because it replaces what the developer has
+    /// in the clipboard; CI runs it.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "writes the real clipboard"]
+    fn a_copy_reaches_the_windows_clipboard() {
+        let long = "x".repeat(MAX_CLIPBOARD_BYTES + 1);
+        for text in ["one\n  two \u{fc} \u{4f60}\u{597d} \u{1f600}", &long] {
+            assert!(copy_to_system_clipboard(text), "not taken");
+            assert_eq!(read_from_system_clipboard().as_deref(), Some(text));
+        }
     }
 
     /// #648: an OSC 52 payload far past what terminals accept is not
