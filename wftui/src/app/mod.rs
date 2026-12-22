@@ -8939,6 +8939,42 @@ mod tests {
         );
     }
 
+    /// #175: tmux and several terminals send a pasted line break as a bare
+    /// CR, Windows sends CRLF. Both used to be dropped, which ran every line
+    /// of the paste together.
+    #[tokio::test]
+    async fn a_paste_keeps_its_line_breaks_however_they_are_sent() {
+        for sent in [
+            "one\rtwo\r\rthree",
+            "one\r\ntwo\r\n\r\nthree",
+            "one\ntwo\n\nthree",
+        ] {
+            let mut app = test_app();
+            app.screens.push(screens::home_state(false));
+            app.reply_to_thread(&Thread {
+                thread_id: 7,
+                ..Default::default()
+            });
+            app.handle_paste(sent.into());
+            match app.screens.last() {
+                Some(Screen::Compose(c)) => assert_eq!(c.body, "one\ntwo\n\nthree", "{sent:?}"),
+                _ => panic!("expected a composer"),
+            }
+            app.screens
+                .push(Screen::NewConversation(screens::NewConversationState {
+                    field: 2,
+                    ..Default::default()
+                }));
+            app.handle_paste(sent.into());
+            match app.screens.last() {
+                Some(Screen::NewConversation(n)) => {
+                    assert_eq!(n.body, "one\ntwo\n\nthree", "{sent:?}")
+                }
+                _ => panic!("expected the form"),
+            }
+        }
+    }
+
     /// A kind this build cannot map — a report draft, or one an add-on adds
     /// later — is skipped, never guessed at.
     #[tokio::test]

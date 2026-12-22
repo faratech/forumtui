@@ -198,6 +198,9 @@ impl App {
         if text.is_empty() {
             return;
         }
+        // Terminals differ in what they send for a line break in a paste:
+        // tmux a bare CR, Windows CRLF (#175).
+        let text = text.replace("\r\n", "\n").replace('\r', "\n");
         self.clipboard = text.clone();
         if matches!(self.screens.last(), Some(Screen::Compose(c)) if c.busy)
             || matches!(self.screens.last(), Some(Screen::NewConversation(c)) if c.busy)
@@ -207,8 +210,7 @@ impl App {
         }
         // The palette owns the keyboard while it is up, so it owns pastes too.
         if let Some(palette) = self.palette.as_mut() {
-            let sanitized =
-                crate::editor::normalize_control_chars(&text.replace(['\r', '\n'], " "));
+            let sanitized = crate::editor::normalize_control_chars(&text.replace('\n', " "));
             crate::editor::insert_str(&mut palette.query, &mut palette.cursor, &sanitized);
             palette.after_paste();
             return;
@@ -217,8 +219,7 @@ impl App {
             match screen {
                 // The Setup screen: whichever field has the caret.
                 Screen::Setup(ss) => {
-                    let sanitized =
-                        crate::editor::normalize_control_chars(&text.replace(['\r', '\n'], ""));
+                    let sanitized = crate::editor::normalize_control_chars(&text.replace('\n', ""));
                     let (field, cursor) = ss.text_mut(ss.field);
                     crate::editor::insert_str(field, cursor, &sanitized);
                     self.set_status(format!("Pasted {} characters", text.chars().count()));
@@ -226,25 +227,21 @@ impl App {
                 // The sign-in paste field: a redirect URL is exactly what a
                 // bracketed paste or `^Y` carries here.
                 Screen::Login(ls) if matches!(ls.stage, screens::LoginStage::Pasting { .. }) => {
-                    let sanitized =
-                        crate::editor::normalize_control_chars(&text.replace(['\r', '\n'], ""));
+                    let sanitized = crate::editor::normalize_control_chars(&text.replace('\n', ""));
                     crate::editor::insert_str(&mut ls.paste, &mut ls.paste_cursor, &sanitized);
                     self.set_status("Pasted — press Enter to submit");
                 }
                 Screen::Compose(cs) => {
                     if let Some(path) = cs.file_prompt.as_mut() {
-                        let sanitized = crate::editor::normalize_control_chars(
-                            &text.replace(['\r', '\n'], " "),
-                        );
+                        let sanitized =
+                            crate::editor::normalize_control_chars(&text.replace('\n', " "));
                         crate::editor::insert_str(path, &mut cs.file_prompt_cursor, &sanitized);
                     } else if cs.title_field {
-                        let sanitized = crate::editor::normalize_control_chars(
-                            &text.replace(['\r', '\n'], " "),
-                        );
+                        let sanitized =
+                            crate::editor::normalize_control_chars(&text.replace('\n', " "));
                         crate::editor::insert_str(&mut cs.title, &mut cs.title_cursor, &sanitized);
                     } else {
-                        let sanitized =
-                            crate::editor::normalize_control_chars(&text.replace('\r', ""));
+                        let sanitized = crate::editor::normalize_control_chars(&text);
                         crate::editor::insert_str(&mut cs.body, &mut cs.body_cursor, &sanitized);
                         cs.body_epoch += 1;
                     }
@@ -252,7 +249,7 @@ impl App {
                 }
                 Screen::Search(ss) => {
                     let sanitized =
-                        crate::editor::normalize_control_chars(&text.replace(['\r', '\n'], " "));
+                        crate::editor::normalize_control_chars(&text.replace('\n', " "));
                     if ss.active_field == 1 {
                         crate::editor::insert_str(
                             &mut ss.author,
@@ -271,7 +268,7 @@ impl App {
                 // command output arrives as one question, not as Enters.
                 Screen::AskAi(a) => {
                     let sanitized =
-                        crate::editor::normalize_control_chars(&text.replace(['\r', '\n'], " "));
+                        crate::editor::normalize_control_chars(&text.replace('\n', " "));
                     a.input_mode = true;
                     crate::editor::insert_str(&mut a.input, &mut a.cursor, &sanitized);
                     self.set_status(format!(
@@ -282,9 +279,8 @@ impl App {
                 Screen::NewConversation(ncs) => {
                     match ncs.field {
                         0 => {
-                            let sanitized = crate::editor::normalize_control_chars(
-                                &text.replace(['\r', '\n'], " "),
-                            );
+                            let sanitized =
+                                crate::editor::normalize_control_chars(&text.replace('\n', " "));
                             crate::editor::insert_str(
                                 &mut ncs.recipients,
                                 &mut ncs.recipients_cursor,
@@ -292,9 +288,8 @@ impl App {
                             );
                         }
                         1 => {
-                            let sanitized = crate::editor::normalize_control_chars(
-                                &text.replace(['\r', '\n'], " "),
-                            );
+                            let sanitized =
+                                crate::editor::normalize_control_chars(&text.replace('\n', " "));
                             crate::editor::insert_str(
                                 &mut ncs.title,
                                 &mut ncs.title_cursor,
@@ -302,8 +297,7 @@ impl App {
                             );
                         }
                         _ => {
-                            let sanitized =
-                                crate::editor::normalize_control_chars(&text.replace('\r', ""));
+                            let sanitized = crate::editor::normalize_control_chars(&text);
                             crate::editor::insert_str(
                                 &mut ncs.body,
                                 &mut ncs.body_cursor,
