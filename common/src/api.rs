@@ -631,6 +631,18 @@ impl WfApiClient {
     }
 
     async fn get<T: DeserializeOwned>(&self, path: &str, query: &[(&str, String)]) -> Result<T> {
+        self.get_holding(path, query, &[&self.api_gate]).await
+    }
+
+    /// A GET is always spaced by `api_gate`. `holds` is what a 429 on it
+    /// holds, which is not the same question: it is every lane whose traffic
+    /// the server just refused, and no other.
+    async fn get_holding<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        query: &[(&str, String)],
+        holds: &[&Gate],
+    ) -> Result<T> {
         let token = self.dispatch_token(&[&self.api_gate]).await?;
         let url = format!("{}{path}", self.api_base());
         let resp = self
@@ -642,7 +654,7 @@ impl WfApiClient {
             .await?;
         decode(resp)
             .await
-            .inspect_err(|e| self.note_rate_limit(e, &[&self.api_gate]))
+            .inspect_err(|e| self.note_rate_limit(e, holds))
     }
 
     /// One leg of a search is still search traffic. Keeping this separate
@@ -1472,7 +1484,10 @@ impl WfApi for WfApiClient {
     }
 
     async fn ai_usage(&self) -> Result<crate::ai::AiUsage> {
-        let reply: crate::ai::UsageReply = self.get("/wf-tui-ai", &[]).await?;
+        // The relay refuses for the assistant, not for the forum (#169).
+        let reply: crate::ai::UsageReply = self
+            .get_holding("/wf-tui-ai", &[], &[&self.ai_gate])
+            .await?;
         Ok(reply.usage)
     }
 
@@ -1497,7 +1512,10 @@ impl WfApi for WfApiClient {
         let mut resp = req.send().await?;
         if !resp.status().is_success() {
             let err = error_from_response(resp).await;
-            self.note_rate_limit(&err, &gates);
+            // Only the AI lane, as for a refusal inside the stream (#113):
+            // the forum API was not what refused, and holding its lane
+            // stopped browsing and replies too (#169).
+            self.note_rate_limit(&err, &[&self.ai_gate]);
             return Err(err);
         }
         let mut parser = crate::ai::SseParser::new();
@@ -2659,6 +2677,12 @@ mod tests {
             "{err:?}"
         );
         assert!(c.ai_gate.pending_wait() >= Duration::from_secs(8));
+        // #169: the relay refused, not the forum. Browsing goes on.
+        assert!(
+            c.api_gate.pending_wait() < Duration::from_secs(5),
+            "{:?}",
+            c.api_gate.pending_wait()
+        );
     }
 
     /// #113: a refusal inside the stream (chat.php's `error` frame with
@@ -5266,6 +5290,24 @@ mod tests {
         c.store.save(&sibling).unwrap();
         assert_eq!(c.valid_token().await.unwrap(), "tok-2");
         assert_eq!(c.store.load().unwrap().unwrap().refresh_token, "sibling");
+    }
+
+    /// #169: the allowance request goes through the same relay. Its 429
+    /// holds the AI lane and nothing else.
+    #[tokio::test]
+    async fn an_ai_usage_rate_limit_leaves_the_forum_lane_free() {
+        let server = MockServer::start().await;
+        let _env = EnvGuard::hold(&server.uri(), "/tmp/wftui-t-aiusage429");
+        Mock::given(method("GET"))
+            .and(path("/api/wf-tui-ai"))
+            .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "60"))
+            .mount(&server)
+            .await;
+        let c = logged_in_client("tok-1").await;
+        let err = c.ai_usage().await.expect_err("429");
+        assert!(matches!(err, Error::RateLimited { .. }), "{err:?}");
+        assert!(c.ai_gate.pending_wait() >= Duration::from_secs(58));
+        assert!(c.api_gate.pending_wait() < Duration::from_secs(5));
     }
 
     /// #173: a store that cannot be locked is an I/O problem to report, not
