@@ -282,7 +282,11 @@ impl App {
             Msg::ImageLoaded { key, result } => {
                 self.images.on_loaded(key, result);
             }
-            Msg::PostToggled { verb, result } => {
+            Msg::PostToggled {
+                thread_id,
+                verb,
+                result,
+            } => {
                 match result {
                     Ok(toggle) => {
                         self.set_status(verb.notice(toggle));
@@ -292,12 +296,8 @@ impl App {
                         // A toggle landing after its session ended (the abort
                         // cannot stop one already in the channel) must not
                         // reload anything as a signed-out client.
-                        if self.me.is_some()
-                            && let Some((id, page, sel_post, scroll)) =
-                                open_thread_position(&self.screens)
-                        {
-                            self.keep_thread_position = Some((id, page, sel_post, scroll));
-                            self.load_thread(id, page);
+                        if self.me.is_some() {
+                            self.refresh_thread(thread_id);
                         }
                     }
                     Err(e) => {
@@ -596,7 +596,8 @@ impl App {
                     let keep = self
                         .keep_thread_position
                         .take()
-                        .filter(|(kid, kpage, _, _)| *kid == id && *kpage == page);
+                        .filter(|keep| *keep == (id, page))
+                        .map(|_| view.reading_place());
                     match result {
                         Ok(reply) => {
                             // See ForumLoaded: clear a stale error on success
@@ -611,11 +612,9 @@ impl App {
                             view.last_page = reply.pagination.last_page.max(1);
                             view.total = reply.pagination.total;
                             view.loading = false;
-                            view.scroll = 0;
-                            view.sel_post = 0;
-                            if let Some((_, _, sel_post, scroll)) = keep {
-                                view.sel_post = sel_post.min(view.posts.len().saturating_sub(1));
-                                view.scroll = scroll;
+                            if keep.is_none() {
+                                view.scroll = 0;
+                                view.sel_post = 0;
                             }
                             // `width == 0` is the "never laid out" state (#27):
                             // the first load would wrap everything at the 80
@@ -624,6 +623,9 @@ impl App {
                             // that first render do the only layout.
                             if view.width != 0 {
                                 view.rebuild_lines(&self.theme, &self.glyphs);
+                            }
+                            if let Some(place) = keep {
+                                view.return_to(&place);
                             }
                         }
                         Err(e) => {
@@ -637,6 +639,7 @@ impl App {
                                 Some(max) if max >= 1 && max != page => {
                                     view.last_page = max;
                                     view.loading = true;
+                                    view.loading_page = max;
                                     retry = Some(max);
                                 }
                                 _ => view.error = Some(e.message),
@@ -1329,21 +1332,7 @@ impl App {
                         self.close_sent_composer(idx);
                     }
                     self.set_status("Post saved.");
-                    let page = self
-                        .screens
-                        .iter()
-                        .rev()
-                        .find_map(|s| match s {
-                            Screen::ThreadView(v) if v.thread.thread_id == thread_id => {
-                                Some(v.page.max(1))
-                            }
-                            _ => None,
-                        })
-                        .unwrap_or(1);
-                    if thread_id > 0 {
-                        self.keep_thread_position = Some((thread_id, page, 0, 0));
-                        self.load_thread(thread_id, page);
-                    }
+                    self.refresh_thread(thread_id);
                 }
                 Err(e) => {
                     let compose_idx = self.screens.iter().rposition(|s| {
@@ -1365,51 +1354,17 @@ impl App {
                     }
                 }
             },
-            Msg::PostDeleted {
-                post_id,
-                thread_id,
-                result,
-            } => match result {
+            Msg::PostDeleted { thread_id, result } => match result {
                 Ok(()) => {
                     self.set_status("Post deleted.");
-                    let page = self
-                        .screens
-                        .iter()
-                        .rev()
-                        .find_map(|s| match s {
-                            Screen::ThreadView(v) if v.thread.thread_id == thread_id => {
-                                Some(v.page.max(1))
-                            }
-                            _ => None,
-                        })
-                        .unwrap_or(1);
-                    self.keep_thread_position = Some((thread_id, page, 0, 0));
-                    self.load_thread(thread_id, page);
-                    let _ = post_id;
+                    self.refresh_thread(thread_id);
                 }
                 Err(e) => self.set_status(format!("Delete failed: {}", e.message)),
             },
-            Msg::SolutionMarked {
-                post_id,
-                thread_id,
-                result,
-            } => match result {
+            Msg::SolutionMarked { thread_id, result } => match result {
                 Ok(()) => {
                     self.set_status("Solution updated.");
-                    let page = self
-                        .screens
-                        .iter()
-                        .rev()
-                        .find_map(|s| match s {
-                            Screen::ThreadView(v) if v.thread.thread_id == thread_id => {
-                                Some(v.page.max(1))
-                            }
-                            _ => None,
-                        })
-                        .unwrap_or(1);
-                    self.keep_thread_position = Some((thread_id, page, 0, 0));
-                    self.load_thread(thread_id, page);
-                    let _ = post_id;
+                    self.refresh_thread(thread_id);
                 }
                 Err(e) => self.set_status(format!("Could not mark solution: {}", e.message)),
             },

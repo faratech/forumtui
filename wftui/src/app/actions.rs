@@ -196,6 +196,7 @@ impl App {
                 // under whatever token is live by the time it fires.
                 let api = self.api.clone();
                 let tx = self.tx.clone();
+                let thread_id = self.top_thread_id();
                 let generation = self.session_generation;
                 self.spawn_write(async move {
                     let result = api
@@ -205,6 +206,7 @@ impl App {
                     tx.send(session_msg(
                         generation,
                         Msg::PostToggled {
+                            thread_id,
                             verb: PostVerb::Like,
                             result,
                         },
@@ -216,14 +218,22 @@ impl App {
                 let api = self.api.clone();
                 let tx = self.tx.clone();
                 let verb = PostVerb::of_vote(&vote_type);
+                let thread_id = self.top_thread_id();
                 let generation = self.session_generation;
                 self.spawn_write(async move {
                     let result = api
                         .vote_post(post_id, &vote_type)
                         .await
                         .map_err(|e| TaskError::of(&e));
-                    tx.send(session_msg(generation, Msg::PostToggled { verb, result }))
-                        .ok();
+                    tx.send(session_msg(
+                        generation,
+                        Msg::PostToggled {
+                            thread_id,
+                            verb,
+                            result,
+                        },
+                    ))
+                    .ok();
                 });
             }
             Action::OpenDrafts => self.open_drafts(),
@@ -318,11 +328,7 @@ impl App {
                         .map_err(|e| TaskError::of(&e));
                     tx.send(session_msg(
                         generation,
-                        Msg::PostDeleted {
-                            post_id,
-                            thread_id,
-                            result,
-                        },
+                        Msg::PostDeleted { thread_id, result },
                     ))
                     .ok();
                 });
@@ -338,11 +344,7 @@ impl App {
                         .map_err(|e| TaskError::of(&e));
                     tx.send(session_msg(
                         generation,
-                        Msg::SolutionMarked {
-                            post_id,
-                            thread_id,
-                            result,
-                        },
+                        Msg::SolutionMarked { thread_id, result },
                     ))
                     .ok();
                 });
@@ -817,6 +819,19 @@ impl App {
     // layout. These three helpers are the single place that knows both shapes,
     // so a message handler never has to.
 
+    /// The thread whose view is topmost, 0 without one: which page a like or
+    /// a vote on one of its posts has to refresh.
+    fn top_thread_id(&self) -> u32 {
+        self.screens
+            .iter()
+            .rev()
+            .find_map(|s| match s {
+                Screen::ThreadView(v) => Some(v.thread.thread_id),
+                _ => None,
+            })
+            .unwrap_or(0)
+    }
+
     pub fn load_thread(&mut self, id: u32, page: u32) {
         let load_id = self.next_load_id();
         if let Some(view) = self.screens.iter_mut().rev().find_map(|s| match s {
@@ -825,8 +840,27 @@ impl App {
         }) {
             view.load_id = load_id;
             view.loading = true;
+            view.loading_page = page.max(1);
         }
         self.fetch_thread(id, page, load_id);
+    }
+
+    /// A post of thread `id` changed: fetch the page it is open at again and
+    /// leave the reader where they are.
+    ///
+    /// Not while another page is on its way: the refresh would take that
+    /// load's place and pull the reader back (#191).
+    pub(super) fn refresh_thread(&mut self, id: u32) {
+        let page = self.screens.iter().rev().find_map(|s| match s {
+            Screen::ThreadView(v) if id > 0 && v.thread.thread_id == id => {
+                (!v.turning_page()).then_some(v.page.max(1))
+            }
+            _ => None,
+        });
+        if let Some(page) = page {
+            self.keep_thread_position = Some((id, page));
+            self.load_thread(id, page);
+        }
     }
 
     /// The request half of `load_thread`, for a caller that has already

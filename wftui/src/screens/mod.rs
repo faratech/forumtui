@@ -64,6 +64,60 @@ pub(crate) fn paint_selection_gutter(
     }
 }
 
+/// Where a reader is on a thread's page, by post: a reload can add and
+/// remove rows and posts above it (#190).
+pub struct ReadingPlace {
+    /// The selected post, as `(id, index)`.
+    selected: (u32, usize),
+    /// The post at the top of the pane, as `(id, index, rows into it)`.
+    /// `None` at the very top of the page, above the first post.
+    top: Option<(u32, usize, usize)>,
+}
+
+impl ThreadViewState {
+    /// Another page is on its way, so what is on screen is about to go.
+    pub fn turning_page(&self) -> bool {
+        self.loading && self.loading_page != self.page.max(1)
+    }
+
+    pub fn reading_place(&self) -> ReadingPlace {
+        let id = |i: usize| self.posts.get(i).map_or(0, |p| p.post_id);
+        let top = self
+            .post_line_offsets
+            .iter()
+            .rposition(|&start| start <= self.scroll)
+            .map(|i| (id(i), i, self.scroll - self.post_line_offsets[i]));
+        ReadingPlace {
+            selected: (id(self.sel_post), self.sel_post),
+            top,
+        }
+    }
+
+    /// Go back to `place` on the reloaded page. A post that is gone hands
+    /// its place to the one that took it.
+    pub fn return_to(&mut self, place: &ReadingPlace) {
+        let last = self.posts.len().saturating_sub(1);
+        let find = |id: u32| self.posts.iter().position(|p| p.post_id == id);
+        self.sel_post = find(place.selected.0).unwrap_or(place.selected.1.min(last));
+        let Some((id, index, rows)) = place.top else {
+            return;
+        };
+        let (top, rows) = match find(id) {
+            Some(top) => (top, rows),
+            None => (index.min(last), 0),
+        };
+        let Some(&start) = self.post_line_offsets.get(top) else {
+            return;
+        };
+        let end = self
+            .post_line_offsets
+            .get(top + 1)
+            .copied()
+            .unwrap_or(self.lines.len());
+        self.scroll = (start + rows).min(end.saturating_sub(1));
+    }
+}
+
 /// The widget state of a list last drawn with row `offset` at the top.
 ///
 /// A fresh state every frame scrolled the selection to the nearest edge
@@ -396,6 +450,8 @@ pub struct ThreadViewState {
     pub sel_post: usize,
     pub post_line_offsets: Vec<usize>,
     pub loading: bool,
+    /// The page the load in flight is for (`turning_page`).
+    pub loading_page: u32,
     pub error: Option<String>,
     /// The newest post date the reader has actually had on screen (#694),
     /// and the newest one already reported. A thread is marked read up to

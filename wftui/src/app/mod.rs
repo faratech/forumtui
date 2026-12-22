@@ -482,12 +482,10 @@ pub enum Msg {
         result: TaskResult<()>,
     },
     PostDeleted {
-        post_id: u32,
         thread_id: u32,
         result: TaskResult<()>,
     },
     SolutionMarked {
-        post_id: u32,
         thread_id: u32,
         result: TaskResult<()>,
     },
@@ -538,6 +536,8 @@ pub enum Msg {
     /// insert-vs-delete is what decides the wording, and the ♡/▲ footer is
     /// baked into the post lines, so the page is re-fetched (issue #538).
     PostToggled {
+        /// The thread the post is in, 0 when no thread view asked.
+        thread_id: u32,
         verb: PostVerb,
         result: TaskResult<Toggle>,
     },
@@ -730,9 +730,10 @@ pub struct App {
     /// message (`set_hint`) that stays until something else overwrites it.
     status_set_at: Option<std::time::Instant>,
     /// Set just before a reload whose only purpose is to refresh a thread page
-    /// in place (`thread_id`, `page`, `sel_post`, `scroll`); consumed by the
-    /// matching `Msg::ThreadLoaded` (issue #538).
-    keep_thread_position: Option<(u32, u32, usize, usize)>,
+    /// in place (`thread_id`, `page`); consumed by the matching
+    /// `Msg::ThreadLoaded` (issue #538), which reads the reader's place at
+    /// that moment, not at this one (#190).
+    keep_thread_position: Option<(u32, u32)>,
     show_help: bool,
     /// The go-to palette, when it is open. It owns the keyboard while it is.
     palette: Option<Palette>,
@@ -1961,7 +1962,7 @@ impl App {
         // instead of the top (#129).
         if let Some(Screen::ThreadView(view)) = &gone {
             let id = view.thread.thread_id;
-            if self.keep_thread_position.is_some_and(|(kid, ..)| kid == id)
+            if self.keep_thread_position.is_some_and(|(kid, _)| kid == id)
                 && !self
                     .screens
                     .iter()
@@ -3620,18 +3621,6 @@ const SESSION_RECHECK_RETRY_MSG: &str = "Session token changed elsewhere — re-
 /// always initiated from one, but a stale/missing view must not crash the
 /// reload, just fall back to asking for page 2 (which the API's max-page
 /// clamp will correct if that's wrong too).
-/// The topmost open thread view as (`thread_id`, `page`, `sel_post`,
-/// `scroll`) — what a like/vote needs to refresh the page it acted on without
-/// losing the reader's place.
-fn open_thread_position(screens: &[Screen]) -> Option<(u32, u32, usize, usize)> {
-    screens.iter().rev().find_map(|s| match s {
-        Screen::ThreadView(v) if v.thread.thread_id > 0 => {
-            Some((v.thread.thread_id, v.page.max(1), v.sel_post, v.scroll))
-        }
-        _ => None,
-    })
-}
-
 fn known_thread_last_page(screens: &[Screen], thread_id: u32) -> u32 {
     screens
         .iter()
@@ -3758,7 +3747,6 @@ mod tests {
         );
         assert!(
             session_error_of(&Msg::PostDeleted {
-                post_id: 1,
                 thread_id: 2,
                 result: Err(error()),
             })
@@ -3766,7 +3754,6 @@ mod tests {
         );
         assert!(
             session_error_of(&Msg::SolutionMarked {
-                post_id: 1,
                 thread_id: 2,
                 result: Err(error()),
             })
@@ -5707,7 +5694,7 @@ mod tests {
         };
         app.screens.push(screens::home_state(false));
         app.push_screen(view());
-        app.keep_thread_position = Some((42, 2, 3, 12));
+        app.keep_thread_position = Some((42, 2));
         assert!(app.pop_screen());
         assert!(
             app.keep_thread_position.is_none(),
@@ -5738,7 +5725,7 @@ mod tests {
         );
 
         // Popping some OTHER screen keeps a live view's hint.
-        app.keep_thread_position = Some((42, 2, 3, 12));
+        app.keep_thread_position = Some((42, 2));
         app.push_screen(screens::home_state(false));
         assert!(app.pop_screen());
         assert!(app.keep_thread_position.is_some());
@@ -6273,7 +6260,7 @@ mod tests {
             username: "kemical".into(),
             ..Default::default()
         });
-        app.keep_thread_position = Some((42, 1, 0, 0));
+        app.keep_thread_position = Some((42, 1));
         app.screens
             .push(Screen::ThreadView(screens::ThreadViewState {
                 thread: Thread {
@@ -7475,7 +7462,7 @@ mod tests {
         });
         app.screens.push(screens::home_state(false));
         app.screens.push(screens::search_state());
-        app.keep_thread_position = Some((42, 1, 0, 0));
+        app.keep_thread_position = Some((42, 1));
         app.open_palette();
         assert!(
             app.palette.is_some(),
@@ -7683,7 +7670,7 @@ mod tests {
         });
         app.screens.push(screens::home_state(false));
         app.screens.push(screens::search_state());
-        app.keep_thread_position = Some((42, 1, 0, 0));
+        app.keep_thread_position = Some((42, 1));
 
         let generation = app.bootstrap_generation;
         app.handle_msg(Msg::Bootstrap {
@@ -7813,6 +7800,7 @@ mod tests {
                 ..Default::default()
             }));
         app.handle_msg(Msg::PostToggled {
+            thread_id: 42,
             verb: PostVerb::Like,
             result: Err(phrase_error(
                 "reacting_to_your_own_content_is_considered_cheating",
@@ -8035,10 +8023,7 @@ mod tests {
             ..Default::default()
         }));
 
-        // What the toggle handler hands to `load_thread`.
-        assert_eq!(open_thread_position(&app.screens), Some((42, 2, 3, 12)));
-
-        app.keep_thread_position = Some((42, 2, 3, 12));
+        app.keep_thread_position = Some((42, 2));
         app.handle_msg(Msg::ThreadLoaded {
             id: 42,
             page: 2,
@@ -12252,7 +12237,7 @@ mod tests {
             "the editor closes on success"
         );
         assert_eq!(
-            app.keep_thread_position.map(|(id, page, _, _)| (id, page)),
+            app.keep_thread_position,
             Some((9, 2)),
             "and the thread reloads on the page the post is on"
         );
@@ -13832,6 +13817,7 @@ mod tests {
                 ..Default::default()
             }));
         let toggle = |result: Result<Toggle, TaskError>| Msg::PostToggled {
+            thread_id: 42,
             verb: PostVerb::Like,
             result,
         };
@@ -13840,7 +13826,7 @@ mod tests {
         // page re-fetch keeps the reader's place (issue #538).
         app.handle_msg(toggle(Ok(Toggle::Inserted)));
         assert!(
-            matches!(&app.keep_thread_position, Some((42, 2, ..))),
+            matches!(&app.keep_thread_position, Some((42, 2))),
             "a live session reloads the page: {:?}",
             app.keep_thread_position
         );
@@ -15598,6 +15584,226 @@ mod tests {
             panic!("expected the thread view");
         };
         assert_eq!(v.thread.thread_id, i as u32 + 1);
+    }
+
+    /// Page `page` of thread 42 as the server sends it, `ids` its posts.
+    fn thread_page(page: u32, load_id: u64, ids: impl IntoIterator<Item = u32>) -> Msg {
+        Msg::ThreadLoaded {
+            id: 42,
+            page,
+            load_id,
+            result: Ok(ThreadReply {
+                thread: thread(42),
+                posts: ids
+                    .into_iter()
+                    .map(|post_id| Post {
+                        post_id,
+                        username: "kemical".into(),
+                        message: format!("post {post_id}\n{}", "line\n".repeat(6)),
+                        ..Default::default()
+                    })
+                    .collect(),
+                pagination: common::models::Pagination {
+                    current_page: page,
+                    last_page: 3,
+                    total: 30,
+                    ..Default::default()
+                },
+            }),
+        }
+    }
+
+    fn top_view(app: &App) -> &screens::ThreadViewState {
+        app.screens
+            .iter()
+            .rev()
+            .find_map(|s| match s {
+                Screen::ThreadView(v) => Some(v),
+                _ => None,
+            })
+            .expect("a thread view")
+    }
+
+    /// Thread 42 on page 1 of 3, posts 101-110, post 107 selected and at the
+    /// top of the pane, with its second line first.
+    fn app_reading_post_107() -> App {
+        let mut app = home_app();
+        app.screens
+            .push(Screen::ThreadView(screens::ThreadViewState {
+                thread: thread(42),
+                ..Default::default()
+            }));
+        app.load_thread(42, 1);
+        let load_id = top_view(&app).load_id;
+        app.handle_msg(thread_page(1, load_id, 101..=110));
+        frame(&mut app, 80, 24);
+        if let Some(Screen::ThreadView(v)) = app.screens.last_mut() {
+            v.sel_post = 6;
+            v.scroll = v.post_line_offsets[6] + 1;
+        }
+        frame(&mut app, 80, 24);
+        app
+    }
+
+    /// The post selected, and the post and line within it at the top.
+    fn reading(app: &App) -> (u32, u32, usize) {
+        let v = top_view(app);
+        let top = v
+            .post_line_offsets
+            .iter()
+            .rposition(|&at| at <= v.scroll)
+            .unwrap_or(0);
+        (
+            v.posts[v.sel_post].post_id,
+            v.posts[top].post_id,
+            v.scroll.saturating_sub(v.post_line_offsets[top]),
+        )
+    }
+
+    type Step = fn(&mut App);
+
+    /// The replies that make a thread view fetch its page again.
+    fn post_changes() -> Vec<(&'static str, Step)> {
+        vec![
+            ("like", |app| {
+                app.handle_msg(Msg::PostToggled {
+                    thread_id: 42,
+                    verb: PostVerb::Like,
+                    result: Ok(Toggle::Inserted),
+                })
+            }),
+            ("edit", |app| {
+                app.screens.push(Screen::Compose(screens::ComposeState {
+                    target: Some(ComposeTarget::EditPost {
+                        post_id: 103,
+                        thread_id: 42,
+                        thread_title: "Thread 42".into(),
+                    }),
+                    ..Default::default()
+                }));
+                app.handle_msg(Msg::PostEdited {
+                    post_id: 103,
+                    result: Ok(()),
+                })
+            }),
+            ("delete", |app| {
+                app.handle_msg(Msg::PostDeleted {
+                    thread_id: 42,
+                    result: Ok(()),
+                })
+            }),
+            ("solution", |app| {
+                app.handle_msg(Msg::SolutionMarked {
+                    thread_id: 42,
+                    result: Ok(()),
+                })
+            }),
+        ]
+    }
+
+    /// #190: the page comes back with the reader where they are: the same
+    /// post selected and the same line at the top, even if a post above is
+    /// gone. A second `S` or `l` must act on the post the first one did.
+    #[tokio::test]
+    async fn a_refresh_after_an_action_keeps_the_readers_place() {
+        for (name, act) in post_changes() {
+            let mut app = app_reading_post_107();
+            assert_eq!(reading(&app), (107, 107, 1), "test setup");
+            act(&mut app);
+            let v = top_view(&app);
+            assert!(v.loading, "{name}: the page is fetched again");
+            let load_id = v.load_id;
+            // Post 103 is deleted, and its edit made it longer.
+            let ids = (101..=110).filter(|id| name != "delete" || *id != 103);
+            app.handle_msg(thread_page(1, load_id, ids));
+            frame(&mut app, 80, 24);
+            assert_eq!(reading(&app), (107, 107, 1), "{name}");
+        }
+    }
+
+    /// #190: the place is the one at the time the page arrives, not at the
+    /// time the like went out.
+    #[tokio::test]
+    async fn a_refresh_does_not_undo_moving_on() {
+        for (name, act) in post_changes() {
+            let mut app = app_reading_post_107();
+            act(&mut app);
+            let load_id = top_view(&app).load_id;
+            app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+            frame(&mut app, 80, 24);
+            let moved = reading(&app);
+            assert_eq!(moved.0, 108, "{name}: test setup");
+            app.handle_msg(thread_page(1, load_id, 101..=110));
+            frame(&mut app, 80, 24);
+            assert_eq!(reading(&app), moved, "{name}");
+        }
+    }
+
+    /// Deleting the selected post selects the one that takes its place.
+    #[tokio::test]
+    async fn deleting_the_selected_post_moves_to_the_next_one() {
+        let mut app = app_reading_post_107();
+        app.handle_msg(Msg::PostDeleted {
+            thread_id: 42,
+            result: Ok(()),
+        });
+        let load_id = top_view(&app).load_id;
+        app.handle_msg(thread_page(1, load_id, (101..=110).filter(|id| *id != 107)));
+        frame(&mut app, 80, 24);
+        let (selected, top, _) = reading(&app);
+        assert_eq!((selected, top), (108, 108));
+    }
+
+    /// #191: the reply to a like, an edit, a delete or a solution refreshes
+    /// the page on screen. When the reader is on the way to another page
+    /// that refresh would cancel the page turn.
+    #[tokio::test]
+    async fn a_page_turn_survives_the_reply_to_an_action() {
+        for (name, act) in post_changes() {
+            let mut app = app_reading_post_107();
+            app.handle_key(KeyEvent::new(KeyCode::Char(']'), KeyModifiers::NONE));
+            let turning = top_view(&app).load_id;
+            act(&mut app);
+            assert_eq!(top_view(&app).load_id, turning, "{name}: turn cancelled");
+            app.handle_msg(thread_page(2, turning, 111..=120));
+            let v = top_view(&app);
+            assert_eq!((v.page, v.loading), (2, false), "{name}");
+            assert_eq!((v.sel_post, v.scroll), (0, 0), "{name}: a new page");
+        }
+    }
+
+    /// A second like while the page is on its way back asks for it again:
+    /// that reply may have been written before the second like was.
+    #[tokio::test]
+    async fn a_second_like_refreshes_the_page_again() {
+        let mut app = app_reading_post_107();
+        let (_, like) = post_changes().remove(0);
+        like(&mut app);
+        let first = top_view(&app).load_id;
+        like(&mut app);
+        assert_ne!(top_view(&app).load_id, first);
+    }
+
+    /// #191: a like that comes back after the reader opened another thread
+    /// is no reason to fetch that one.
+    #[tokio::test]
+    async fn the_reply_to_a_like_refreshes_the_thread_it_was_given_in() {
+        let mut app = app_reading_post_107();
+        let liked = top_view(&app).load_id;
+        app.screens
+            .push(Screen::ThreadView(screens::ThreadViewState {
+                thread: thread(43),
+                posts: vec![Post::default()],
+                load_id: 900,
+                page: 1,
+                last_page: 1,
+                ..Default::default()
+            }));
+        let (_, like) = post_changes().remove(0);
+        like(&mut app);
+        assert_eq!(top_view(&app).load_id, 900, "thread 43 is left alone");
+        app.screens.pop();
+        assert_ne!(top_view(&app).load_id, liked, "thread 42 is refreshed");
     }
 
     /// Right click (a long press on a phone terminal) is "open this on the
